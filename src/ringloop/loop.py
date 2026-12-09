@@ -283,7 +283,7 @@ class Server(asyncio.AbstractServer):
 
 
 class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
-    def __init__(self, *, backend=None):
+    def __init__(self, *, backend: str | None = None) -> None:
         self._init_core(backend)
         # As asyncio: `python -X dev` and PYTHONASYNCIODEBUG switch debug mode on.
         self._debug = sys.flags.dev_mode or (

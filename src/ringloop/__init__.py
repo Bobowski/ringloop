@@ -14,7 +14,7 @@ developer's Mac and on the Linux server; `ringloop.NATIVE` says which it is.
 import asyncio
 import sys
 from collections.abc import Coroutine
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 _T = TypeVar("_T")
 
@@ -26,7 +26,11 @@ __all__ = ["Loop", "NATIVE", "Server", "__version__", "install", "new_event_loop
 #: `new_event_loop()` returns asyncio's loop.
 NATIVE: bool = sys.platform == "linux"
 
-if NATIVE:
+if TYPE_CHECKING:
+    # The real classes, whatever platform the type checker assumes: code is
+    # often checked on a laptop and run on a Linux server.
+    from .loop import Loop, Server
+elif NATIVE:
     from .loop import Loop, Server
 else:
     class Loop:

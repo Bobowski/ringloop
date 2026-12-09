@@ -39,6 +39,7 @@ test = [
     "pytest>=8",
     "pytest-asyncio>=1.0",
     "pytest-timeout>=2",
+    "mypy",
     "uvicorn",
     "starlette",
     "fastapi",
@@ -57,7 +58,7 @@ where = ["src"]
 version = { attr = "ringloop.__version__" }
 
 [tool.setuptools.package-data]
-ringloop = ["py.typed"]
+ringloop = ["py.typed", "*.pyi"]
 
 # The Cython and C sources go into the sdist (MANIFEST.in), not into wheels.
 [tool.setuptools.exclude-package-data]

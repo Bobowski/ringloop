@@ -1,0 +1,59 @@
+"""The package is typed (`py.typed`): type checkers must see `ringloop.Loop`
+as the loop it is. The engine is compiled, so they read its types from
+`_core.pyi`; without it pyright reported every method of a `ringloop.Loop`
+as an unknown attribute, and mypy typed them as Any."""
+
+import ast
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+import ringloop
+
+STUB = os.path.join(os.path.dirname(ringloop.__file__), "_core.pyi")
+
+
+def test_the_engine_has_a_type_stub():
+    assert os.path.exists(STUB)
+
+
+def test_the_stub_declares_only_what_the_engine_has():
+    from ringloop import _core
+
+    with open(STUB) as f:
+        tree = ast.parse(f.read())
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            assert callable(getattr(_core, node.name, None)), node.name
+        elif isinstance(node, ast.ClassDef):
+            runtime = getattr(_core, node.name, None)
+            assert isinstance(runtime, type), node.name
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name != "__getattr__":
+                    assert hasattr(runtime, item.name), f"{node.name}.{item.name}"
+                elif isinstance(item, ast.AnnAssign):
+                    assert item.target.id in dir(runtime), f"{node.name}.{item.target.id}"
+
+
+def test_mypy_sees_a_concrete_loop(tmp_path):
+    pytest.importorskip("mypy")
+    program = tmp_path / "user.py"
+    program.write_text(textwrap.dedent("""
+        import ringloop
+        loop = ringloop.Loop()
+        reveal_type(loop.backend)
+        reveal_type(loop.call_soon(print))
+        loop.no_such_method()
+    """))
+    src = os.path.dirname(os.path.dirname(ringloop.__file__))
+    proc = subprocess.run(
+        [sys.executable, "-m", "mypy", "--no-incremental", "--follow-imports=silent", str(program)],
+        capture_output=True, text=True, env={**os.environ, "MYPYPATH": src}, cwd=tmp_path)
+    out = proc.stdout
+    assert "Cannot instantiate abstract class" not in out, out
+    assert "Literal['uring'] | Literal['epoll']" in out, out
+    assert "asyncio.events.Handle" in out, out
+    assert '"Loop" has no attribute "no_such_method"' in out, out
