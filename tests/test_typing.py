@@ -5,6 +5,7 @@ as an unknown attribute, and mypy typed them as Any."""
 
 import ast
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -54,6 +55,11 @@ def test_mypy_sees_a_concrete_loop(tmp_path):
         capture_output=True, text=True, env={**os.environ, "MYPYPATH": src}, cwd=tmp_path)
     out = proc.stdout
     assert "Cannot instantiate abstract class" not in out, out
-    assert "Literal['uring'] | Literal['epoll']" in out, out
-    assert "asyncio.events.Handle" in out, out
+    revealed = dict(re.findall(r"user\.py:(\d+): note: Revealed type is \"(.*)\"", out))
+    # mypy spells a union of literals in more than one way across versions:
+    # Literal['uring', 'epoll'], Literal['uring'] | Literal['epoll'],
+    # Union[Literal['uring'], Literal['epoll']].
+    assert set(re.findall(r"'(\w+)'", revealed.get("4", ""))) == {"uring", "epoll"}, out
+    assert "Any" not in revealed["4"], out
+    assert revealed.get("5") == "asyncio.events.Handle", out
     assert '"Loop" has no attribute "no_such_method"' in out, out

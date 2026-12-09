@@ -39,7 +39,7 @@ test = [
     "pytest>=8",
     "pytest-asyncio>=1.0",
     "pytest-timeout>=2",
-    "mypy",
+    "mypy>=1.8",
     "uvicorn",
     "starlette",
     "fastapi",
