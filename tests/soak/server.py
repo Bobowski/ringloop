@@ -9,12 +9,15 @@
   W  echo the first chunk, then write_eof() (half-close)
   S  send a 1 MiB file with loop.sendfile(), then close
   ?  (control) answer one line of JSON: transports the loop still holds,
-     open descriptors, resident memory; then close
+     open descriptors, resident memory (after a collection and malloc_trim);
+     then close
 
 tests/soak/client.py drives it and checks that nothing is left behind.
 """
 import argparse
 import asyncio
+import ctypes
+import gc
 import json
 import os
 import ssl
@@ -35,11 +38,25 @@ FILE.write(os.urandom(1024 * 1024))
 FILE.flush()
 
 
-def stats(loop):
+# glibc keeps the memory that a burst of connections freed (here several
+# hundred MiB of 4 MiB buffers), and how much of it stays resident depends on
+# how the burst went. malloc_trim() gives the free pages back, so that what
+# stays resident is memory that something still holds.
+malloc_trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+
+
+def rss():
     with open("/proc/self/statm") as f:
-        rss = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
-    return {"live": loop._core.live_count(), "fds": len(os.listdir("/proc/self/fd")), "rss": rss,
-            "backend": loop.backend, "tasks": len(asyncio.all_tasks(loop))}
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+def stats(loop):
+    untrimmed = rss()
+    gc.collect()
+    if malloc_trim is not None:
+        malloc_trim(0)
+    return {"live": loop._core.live_count(), "fds": len(os.listdir("/proc/self/fd")), "rss": rss(),
+            "untrimmed": untrimmed, "backend": loop.backend, "tasks": len(asyncio.all_tasks(loop))}
 
 
 class Chaos(asyncio.Protocol):

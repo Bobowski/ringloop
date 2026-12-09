@@ -129,13 +129,17 @@ async def main():
     total = sum(counts.values())
     print(f"{after['backend']}: {total} connections in {args.seconds:.0f} s; "
           f"live {before['live']} -> {after['live']}, fds {before['fds']} -> {after['fds']}, "
-          f"rss MiB {before['rss'] >> 20} -> {' -> '.join(str(s['rss'] >> 20) for s in samples)}, tasks {after['tasks']}")
+          f"rss MiB {before['rss'] >> 20} -> {' -> '.join(str(s['rss'] >> 20) for s in samples)} "
+          f"(untrimmed {' -> '.join(str(s['untrimmed'] >> 20) for s in samples)}), tasks {after['tasks']}")
     problems = list(dict.fromkeys(wrong))
     if after["live"] != before["live"]:
         problems.append(f"the loop still holds {after['live'] - before['live']} transports")
     if after["fds"] != before["fds"]:
         problems.append(f"{after['fds'] - before['fds']} descriptors were not released")
-    if samples[-1]["rss"] > max(s["rss"] for s in samples[:-1]) * 1.15 + (16 << 20):
+    # The server's memory after malloc_trim (server.py) stays within a MiB or
+    # two from round to round. A leak of 1 KiB per connection adds 10 MiB or
+    # more in a round of 15 s.
+    if samples[-1]["rss"] > max(s["rss"] for s in samples[:-1]) + (8 << 20):
         problems.append("memory kept growing")
     for p in problems[:20]:
         print("PROBLEM:", p)
