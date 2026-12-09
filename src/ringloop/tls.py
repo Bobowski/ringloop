@@ -58,6 +58,7 @@ class SSLTransport(asyncio.Transport):
         # from the raw transport already, so it is owed connection_lost()
         # whatever happens to the handshake (asyncio's STATE_CON_MADE).
         self._app_made = not call_connection_made
+        self._handshake_exc = None  # why the handshake failed: what connection_lost() reports
         self._app_paused = False
         self._app_lost = False
         self._eof_seen = False
@@ -114,6 +115,11 @@ class SSLTransport(asyncio.Transport):
         waiter, self._waiter = self._waiter, None
         if waiter is not None and not waiter.done():
             waiter.set_exception(exc if exc is not None else ConnectionResetError())
+        if self._handshake_exc is not None:
+            # The raw transport was closed because the handshake failed
+            # (its own exception is None then): the application hears why,
+            # as under asyncio, not a clean close.
+            exc = self._handshake_exc
         try:
             if self._app_made and not self._app_lost:
                 self._app_lost = True
@@ -122,6 +128,7 @@ class SSLTransport(asyncio.Transport):
             # Break the reference cycles (a protocol usually keeps its
             # transport): nothing here may need the garbage collector to go.
             self._backlog = None
+            self._handshake_exc = None
             self._raw = None
             self._app = None
             self._app_get_buffer = self._app_buffer_updated = self._app_data_received = None
@@ -187,6 +194,7 @@ class SSLTransport(asyncio.Transport):
                 f"aborting the connection"))
 
     def _fail_handshake(self, exc):
+        self._handshake_exc = exc
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None

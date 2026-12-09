@@ -348,28 +348,156 @@ def test_start_tls_on_a_kept_half_closed_connection_fails_at_once(backend, tls):
     run(main(), backend)
 
 
-def test_a_failed_start_tls_reports_connection_lost_once(backend, tls):
-    # start_tls() takes over a protocol that has had connection_made(): it
-    # is owed exactly one connection_lost(), handshake or not (asyncio:
-    # STATE_CON_MADE). A peer that answers the ClientHello with garbage.
-    _, client_ctx = tls
+class _HandshakePeer(asyncio.Protocol):
+    """The other end of a start_tls(): answers the ClientHello in `mode`."""
+
+    def __init__(self, mode):
+        self.mode = mode
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def data_received(self, data):
+        if self.mode == "garbage":
+            self.transport.write(b"\x00garbage, not TLS\r\n" * 20)
+        elif self.mode == "rst":
+            sock = self.transport.get_extra_info("socket")
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.transport.abort()
+        elif self.mode == "fin":
+            self.transport.close()
+        # otherwise silent: the handshake times out, or the client gives up
+
+
+class _App(asyncio.Protocol):
+    def __init__(self):
+        self.made = 0
+        self.lost = []
+        self.data = b""
+
+    def connection_made(self, transport):
+        self.made += 1
+
+    def data_received(self, data):
+        self.data += data
+
+    def connection_lost(self, exc):
+        self.lost.append(exc)
+
+
+# What the protocol handed to start_tls() hears, exactly once: the reason
+# the handshake failed (as asyncio passes it), None for a close by the
+# application or a cancelled start_tls().
+@pytest.mark.parametrize("mode, lost", [
+    ("garbage", "raised"),               # ssl.SSLError
+    ("badcert", "raised"),               # ssl.SSLCertVerificationError
+    ("fin", ConnectionResetError),
+    ("rst", ConnectionResetError),
+    ("timeout", "raised"),               # asyncio reports nothing here; ringloop the real error
+    ("cancel", None),
+    ("app_close", None),
+    ("app_abort", None),
+    ("ok_close", None),
+])
+def test_start_tls_reports_the_handshake_outcome_to_connection_lost(backend, tls, mode, lost):
+    server_ctx, client_ctx = tls
 
     async def main():
         loop = asyncio.get_running_loop()
-        transport, proto, peer = await _pair(loop, Recorder)
-        peer.setblocking(False)
-        task = asyncio.ensure_future(
-            loop.start_tls(transport, proto, client_ctx, server_hostname="localhost"))
-        hello = await asyncio.wait_for(loop.sock_recv(peer, 4096), 5)
-        assert hello[:1] == b"\x16"  # a TLS handshake record
-        await loop.sock_sendall(peer, b"HTTP/1.1 400 Bad Request\r\n\r\n")
-        with pytest.raises((ConnectionError, ssl.SSLError)):
-            await asyncio.wait_for(task, 5)
-        await asyncio.wait_for(proto.lost, 5)
+        loop.set_exception_handler(lambda loop, context: None)
+        if mode in ("ok_close", "badcert"):
+            async def handle(reader, writer):
+                await reader.readexactly(5)
+                writer.write(b"go")
+                try:
+                    await writer.start_tls(server_ctx)
+                    await reader.read()
+                except Exception:
+                    pass
+                writer.close()
+
+            server = await asyncio.start_server(handle, HOST, 0)
+        else:
+            server = await loop.create_server(lambda: _HandshakePeer(mode), HOST, 0)
+        transport, app = await loop.create_connection(_App, *server.sockets[0].getsockname()[:2])
+        if mode in ("ok_close", "badcert"):
+            transport.write(b"hello")
+            while app.data != b"go":
+                await asyncio.sleep(0.01)
+        ctx = ssl.create_default_context() if mode == "badcert" else client_ctx  # the default CAs refuse ours
+        task = asyncio.ensure_future(loop.start_tls(
+            transport, app, ctx, server_hostname="localhost",
+            ssl_handshake_timeout=0.3 if mode == "timeout" else 5))
+        if mode in ("cancel", "app_close", "app_abort"):
+            await asyncio.sleep(0.05)
+            {"cancel": task.cancel, "app_close": transport.close, "app_abort": transport.abort}[mode]()
+        raised = None
+        try:
+            tls_transport = await asyncio.wait_for(task, 5)
+        except (asyncio.CancelledError, ConnectionError, ssl.SSLError) as exc:
+            raised = exc
+        else:
+            assert mode == "ok_close"
+            tls_transport.close()
+        for _ in range(50):
+            if app.lost:
+                break
+            await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)
-        peer.close()
-        assert len([e for e in proto.events if isinstance(e, tuple) and e[0] == "lost"]) == 1
-        assert loop._core.live_count() == 0
+        server.close()
+        assert app.made == 1 and len(app.lost) == 1, (raised, app.lost)
+        if lost == "raised":
+            assert app.lost[0] is raised, (raised, app.lost)
+        elif lost is None:
+            assert app.lost[0] is None, app.lost
+        else:
+            assert type(app.lost[0]) is lost, app.lost
+        if mode == "badcert":
+            assert isinstance(raised, ssl.SSLCertVerificationError)
+        elif mode == "garbage":
+            assert isinstance(raised, ssl.SSLError)
+        elif mode in ("app_close", "app_abort"):
+            # The application closed the connection under the handshake: the
+            # handshake cannot finish (asyncio returns a closed transport).
+            assert isinstance(raised, ConnectionResetError)
+
+    run(main(), backend)
+
+
+def test_a_failed_tls_connection_tells_its_protocol_nothing(backend, tls):
+    # create_connection(ssl=) and create_server(ssl=) make the protocol only
+    # after the handshake: a failure must reach neither connection_made()
+    # nor connection_lost().
+    server_ctx, _ = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda loop, context: None)
+        apps = []
+
+        def factory():
+            apps.append(_App())
+            return apps[-1]
+
+        async def handle(reader, writer):
+            try:
+                await reader.read()
+            except Exception:
+                pass
+            writer.close()
+
+        server = await asyncio.start_server(handle, HOST, 0, ssl=server_ctx)
+        with pytest.raises(ssl.SSLCertVerificationError):
+            await loop.create_connection(factory, *server.sockets[0].getsockname()[:2],
+                                         ssl=ssl.create_default_context(), server_hostname="localhost")
+        server.close()
+        server = await loop.create_server(factory, HOST, 0, ssl=server_ctx, ssl_handshake_timeout=1)
+        with socket.create_connection(server.sockets[0].getsockname()[:2]) as raw:
+            raw.sendall(b"\x00garbage, not TLS\r\n" * 20)
+            await asyncio.sleep(0.3)
+        await asyncio.sleep(0.1)
+        server.close()
+        assert [(app.made, app.lost) for app in apps] == [(0, []), (0, [])]
 
     run(main(), backend)
 

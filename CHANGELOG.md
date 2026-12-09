@@ -32,7 +32,13 @@ The versions follow semantic versioning. The public interface is what
 - `start_tls()`: when the handshake failed, the protocol that had been
   handed to it never got `connection_lost()` (a `StreamWriter.start_tls()`
   that failed left its reader waiting). As under asyncio, it now gets
-  exactly one.
+  exactly one, with the reason the handshake failed (`ssl.SSLError`,
+  `ssl.SSLCertVerificationError`, `ConnectionResetError` when the peer
+  hung up, the timeout's `ConnectionAbortedError`); `None` when the
+  application closed the connection or cancelled `start_tls()`. A
+  `start_tls()` that the application interrupts with `close()` or
+  `abort()` raises `ConnectionResetError` (asyncio returns a closed
+  transport).
 - `resume_reading()` on a connection whose protocol kept it open after the
   peer's end of input delivers `eof_received()` again, as asyncio's
   transports do (they read the socket again). `start_tls()` on such a
