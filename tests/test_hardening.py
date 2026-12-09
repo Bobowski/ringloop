@@ -5,6 +5,7 @@ import asyncio
 import gc
 import os
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -312,6 +313,32 @@ def test_a_stream_server_waiting_after_the_clients_eof_lets_the_loop_sleep(backe
         await server.wait_closed()
         turns = await idle
         assert turns < 50, f"{turns} turns in 0.3 s of idling"
+
+    run(main(), backend)
+
+
+def test_a_failed_start_tls_reports_connection_lost_once(backend, tls):
+    # start_tls() takes over a protocol that has had connection_made(): it
+    # is owed exactly one connection_lost(), handshake or not (asyncio:
+    # STATE_CON_MADE). A peer that answers the ClientHello with garbage.
+    _, client_ctx = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        transport, proto, peer = await _pair(loop, Recorder)
+        peer.setblocking(False)
+        task = asyncio.ensure_future(
+            loop.start_tls(transport, proto, client_ctx, server_hostname="localhost"))
+        hello = await asyncio.wait_for(loop.sock_recv(peer, 4096), 5)
+        assert hello[:1] == b"\x16"  # a TLS handshake record
+        await loop.sock_sendall(peer, b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        with pytest.raises((ConnectionError, ssl.SSLError)):
+            await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(proto.lost, 5)
+        await asyncio.sleep(0.05)
+        peer.close()
+        assert len([e for e in proto.events if isinstance(e, tuple) and e[0] == "lost"]) == 1
+        assert loop._core.live_count() == 0
 
     run(main(), backend)
 

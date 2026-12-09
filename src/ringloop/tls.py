@@ -54,7 +54,10 @@ class SSLTransport(asyncio.Transport):
         self._state = _HANDSHAKE
         self._timer = None
         self._closing = False
-        self._app_made = False
+        # start_tls(): the application protocol has had connection_made()
+        # from the raw transport already, so it is owed connection_lost()
+        # whatever happens to the handshake (asyncio's STATE_CON_MADE).
+        self._app_made = not call_connection_made
         self._app_paused = False
         self._app_lost = False
         self._eof_seen = False

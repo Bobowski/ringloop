@@ -29,6 +29,10 @@ The versions follow semantic versioning. The public interface is what
   (`DatagramTransport.max_reads`), as libuv does, instead of one. Under a
   burst each datagram cost a turn of the loop, and the socket's receive
   buffer overflowed sooner.
+- `start_tls()`: when the handshake failed, the protocol that had been
+  handed to it never got `connection_lost()` (a `StreamWriter.start_tls()`
+  that failed left its reader waiting). As under asyncio, it now gets
+  exactly one.
 - Typing: the compiled engine has a type stub (`ringloop/_core.pyi`), and
   type checkers see `ringloop.Loop` on every platform. Pyright reported
   every method of a `ringloop.Loop` (`call_soon`, `create_server`, ...) as
