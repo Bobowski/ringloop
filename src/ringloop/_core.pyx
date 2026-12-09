@@ -376,6 +376,7 @@ cdef class Transport:
     cdef bint wpoll_armed       # uring: a poll for "writable" is outstanding
     cdef bint wwaiter_writable  # wwaiter waits for "writable" (else for "output buffer empty")
     cdef object wwaiter         # Future of loop.sendfile(), see _sendfile_wait
+    cdef object eof_again       # Handle: the end of input reported again after a resume (resume_reading)
     cdef int ops                # uring: SQEs naming this socket whose final CQE has not arrived
     cdef OutBuf cur             # output being collected
     cdef OutBuf fly             # uring: output owned by the in-flight send
@@ -748,6 +749,9 @@ cdef class Transport:
         if not self.reading:
             return
         self.reading = False
+        if self.eof_again is not None:
+            (<Handle>self.eof_again).cancel()
+            self.eof_again = None
         # io_uring: leave the multishot recv armed. A pause that ends within
         # the same turn then costs nothing; data that does arrive while paused
         # is stashed and stops the recv (see _stash).
@@ -767,23 +771,36 @@ cdef class Transport:
             self.loop.call_soon(self._resume_stash, context=self.ctx)
         else:
             if self.eof_in and not self.lost_scheduled:
-                self._read_eof_again()
-            self._arm_recv()
+                # resume_reading() after the end of input, on a connection
+                # the protocol kept open. asyncio's resumed transport reads
+                # the socket again, which reports the end again, so the
+                # protocol (often a new one: start_tls() pauses, swaps the
+                # protocol and resumes) hears eof_received() once more;
+                # without it a TLS handshake started on such a connection
+                # waits for its timeout. asyncio's reader runs only if the
+                # transport is still resumed one whole loop iteration later
+                # (a pause in between removes it): two hops here do the
+                # same, so a pause/resume pair within a turn reports
+                # nothing. The socket is not read and the hang-up watch
+                # stays, so a reset is still noticed while paused.
+                self._schedule_eof_again(2)
+            else:
+                self._arm_recv()
 
-    cdef _read_eof_again(self):
-        """resume_reading() after the end of input, on a connection the
-        protocol kept open. Under asyncio a resumed transport reads the
-        socket again, which reports the end again, so the protocol (often a
-        new one: start_tls() pauses, swaps the protocol and resumes) hears
-        eof_received() once more. Without this a TLS handshake started on
-        such a connection would wait for its timeout."""
-        cdef Core core = self.core
-        self.eof_in = False
-        if core.uring and self.in_epoll:
-            # The hang-up watch (_watch_hangup) is for a connection that no
-            # longer reads; the recv armed next reports the end, or an error.
-            self.in_epoll = False
-            epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
+    def _eof_again(self, int hops):
+        self.eof_again = None
+        if not self.eof_in or self.closing or self.lost_scheduled or not self.reading:
+            return
+        if hops > 1:
+            self._schedule_eof_again(hops - 1)
+        else:
+            self.eof_in = False   # _on_eof reports it again, and decides on keeping
+            self._on_eof()
+
+    cdef _schedule_eof_again(self, int hops):
+        if self.eof_again is not None:
+            (<Handle>self.eof_again).cancel()
+        self.eof_again = self.loop.call_soon(self._eof_again, hops, context=self.ctx)
 
     def is_reading(self):
         if not self.started:

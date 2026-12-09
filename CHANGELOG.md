@@ -40,10 +40,14 @@ The versions follow semantic versioning. The public interface is what
   `abort()` raises `ConnectionResetError` (asyncio returns a closed
   transport).
 - `resume_reading()` on a connection whose protocol kept it open after the
-  peer's end of input delivers `eof_received()` again, as asyncio's
-  transports do (they read the socket again). `start_tls()` on such a
-  connection now fails at once instead of waiting for the handshake
-  timeout (60 s by default).
+  peer's end of input reports `eof_received()` again, as asyncio's
+  transports do (they read the socket again), once the transport has stayed
+  resumed for a turn: as under asyncio, a `pause_reading()` /
+  `resume_reading()` pair within one turn reports nothing (uvloop reports
+  the end on every resume). `start_tls()` on such a connection now fails at
+  once instead of waiting for the handshake timeout (60 s by default). A
+  paused half-closed connection still notices a reset or hang-up of the
+  other half.
 - Typing: the compiled engine has a type stub (`ringloop/_core.pyi`), and
   type checkers see `ringloop.Loop` on every platform. Pyright reported
   every method of a `ringloop.Loop` (`call_soon`, `create_server`, ...) as

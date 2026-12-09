@@ -317,6 +317,66 @@ def test_a_stream_server_waiting_after_the_clients_eof_lets_the_loop_sleep(backe
     run(main(), backend)
 
 
+def _keeper():
+    proto = Recorder()
+    proto.keep_open = True
+    return proto
+
+
+def test_a_paused_half_closed_connection_still_notices_a_reset(backend):
+    # After a kept end of input the connection reads nothing, but a reset or
+    # hang-up of the other half must still end it, paused or not; a
+    # pause/resume/pause in one turn dropped the watch, and the reset was
+    # noticed only at the next resume_reading().
+    async def main():
+        loop = asyncio.get_running_loop()
+        transport, proto, peer = await _pair(loop, _keeper)
+        peer.shutdown(socket.SHUT_WR)
+        await asyncio.wait_for(proto.eof, 5)
+        transport.pause_reading()
+        transport.resume_reading()
+        transport.pause_reading()
+        await asyncio.sleep(0.05)
+        before = loop._core.turns
+        await asyncio.sleep(0.3)
+        turns = loop._core.turns - before
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        peer.close()
+        exc = await asyncio.wait_for(proto.lost, 2)
+        # The kernel reports a reset of a half-closed TCP socket (CLOSE_WAIT)
+        # as EPIPE, not ECONNRESET (tcp_reset() in net/ipv4/tcp_input.c).
+        assert isinstance(exc, (ConnectionResetError, BrokenPipeError)), exc
+        assert turns <= 2, f"{turns} turns in 0.3 s of idling"
+        assert not transport.is_reading()
+
+    run(main(), backend)
+
+
+def test_resumes_after_a_kept_eof_report_it_again_as_asyncio_does(backend):
+    # asyncio reads the socket again once a resumed transport has stayed
+    # resumed for a loop iteration, and the socket reports the end again: a
+    # pause/resume pair in one turn reports nothing, a resume that stays
+    # reports eof_received() once more. 1,000 toggles with a sleep(0)
+    # between them: asyncio 3.14 reports the end twice in all.
+    async def main():
+        loop = asyncio.get_running_loop()
+        transport, proto, peer = await _pair(loop, _keeper)
+        peer.shutdown(socket.SHUT_WR)
+        await asyncio.wait_for(proto.eof, 5)
+        for _ in range(1000):
+            transport.pause_reading()
+            transport.resume_reading()
+            await asyncio.sleep(0)
+        for _ in range(5):
+            await asyncio.sleep(0.01)
+        assert proto.events.count("eof") == 2, proto.events
+        transport.close()
+        await asyncio.wait_for(proto.lost, 5)
+        peer.close()
+
+    run(main(), backend)
+
+
 def test_start_tls_on_a_kept_half_closed_connection_fails_at_once(backend, tls):
     # The peer has ended its input, so it can never answer a handshake.
     # asyncio's resumed transport reads the socket again, meets the end,
