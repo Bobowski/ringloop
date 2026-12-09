@@ -23,6 +23,10 @@ The versions follow semantic versioning. The public interface is what
   (`call_soon_threadsafe`, the end of a `run_in_executor` call) runs in the
   turn it wakes the loop for, as under asyncio. It ran one turn later,
   which cost one more `io_uring_enter` or `epoll_wait` per wake-up.
+- UDP: a datagram endpoint reads up to 32 waiting datagrams per wake-up
+  (`DatagramTransport.max_reads`), as libuv does, instead of one. Under a
+  burst each datagram cost a turn of the loop, and the socket's receive
+  buffer overflowed sooner.
 
 ## 1.0.1
 

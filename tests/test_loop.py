@@ -780,6 +780,43 @@ def test_datagram_endpoint(backend):
     run(main(), backend)
 
 
+def test_datagrams_waiting_together_are_read_together(backend):
+    # A burst: each datagram cost a turn of the loop (one read per wake-up),
+    # and a socket buffer fills sooner the longer the loop takes per datagram.
+    class Receiver(asyncio.DatagramProtocol):
+        def __init__(self):
+            self.got = []
+
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def datagram_received(self, data, addr):
+            self.got.append(data)
+            if data == b"close":
+                self.transport.close()  # nothing after this is delivered
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        transport, receiver = await loop.create_datagram_endpoint(Receiver, local_addr=(HOST, 0))
+        addr = transport.get_extra_info("sockname")
+        n = 200
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for i in range(n):
+                sender.sendto(b"%d" % i, addr)
+            before = loop._core.turns
+            while len(receiver.got) < n:
+                await asyncio.sleep(0)
+            turns = loop._core.turns - before
+            assert receiver.got == [b"%d" % i for i in range(n)]
+            assert turns < 30, f"{turns} turns for {n} datagrams"
+            for data in (b"a", b"close", b"b"):
+                sender.sendto(data, addr)
+            await settle()
+        assert receiver.got[n:] == [b"a", b"close"]
+
+    run(main(), backend)
+
+
 def test_sendfile(backend, tmp_path):
     path = tmp_path / "blob"
     blob = os.urandom(5 * 1024 * 1024)

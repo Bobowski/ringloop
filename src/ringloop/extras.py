@@ -555,6 +555,7 @@ class ProcessTransport(asyncio.SubprocessTransport):
 
 class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transport):
     max_size = 256 * 1024
+    max_reads = 32      # datagrams taken per wake-up (see _read_ready)
 
     def __init__(self, loop, sock, protocol, address=None, waiter=None, extra=None):
         super().__init__(extra)
@@ -590,21 +591,28 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
         return self._buffer_size
 
     def _read_ready(self):
+        # Up to max_reads datagrams per wake-up (as libuv takes 32), not one:
+        # under a burst each datagram otherwise costs a turn of the loop,
+        # and the socket's buffer overflows sooner.
         if self._conn_lost:
             return
-        try:
-            data, addr = self._sock.recvfrom(self.max_size)
-        except (BlockingIOError, InterruptedError):
-            return
-        except OSError as exc:
-            self._protocol.error_received(exc)
-            return
-        except (SystemExit, KeyboardInterrupt):
-            raise
-        except BaseException as exc:
-            self._fatal_error(exc, "Fatal read error on datagram transport")
-            return
-        self._protocol.datagram_received(data, addr)
+        recvfrom = self._sock.recvfrom
+        for _ in range(self.max_reads):
+            if self._conn_lost or self._closing:
+                return  # the protocol closed the transport
+            try:
+                data, addr = recvfrom(self.max_size)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError as exc:
+                self._protocol.error_received(exc)
+                return
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                self._fatal_error(exc, "Fatal read error on datagram transport")
+                return
+            self._protocol.datagram_received(data, addr)
 
     @loop_owned
     def sendto(self, data, addr=None):
