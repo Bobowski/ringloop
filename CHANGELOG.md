@@ -15,6 +15,10 @@ The versions follow semantic versioning. The public interface is what
   client that sent `shutdown(SHUT_WR)` and nothing else) cost a core. A poll
   always reports `POLLRDHUP`, which stays set on such a socket; the loop now
   watches it for errors and hang-ups in its epoll set instead.
+- io_uring on Linux 6.15 and newer: an idle loop thread no longer shows as
+  100% I/O wait in `top` and in monitoring. The loop's waits carry
+  `IORING_ENTER_NO_IOWAIT` where the kernel offers it (6.5 to 6.14 still
+  count the wait as I/O wait).
 
 ## 1.0.1
 

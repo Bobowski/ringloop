@@ -93,6 +93,40 @@ def test_backend_probe_on_another_thread_then_run(backend):
         loop.close()
 
 
+def _iowait_ticks():
+    with open("/proc/stat") as f:
+        return int(f.readline().split()[5])  # cpu  user nice system idle iowait ...
+
+
+def test_an_idle_ring_is_not_counted_as_io_wait():
+    # A loop always has requests outstanding (its accepts and recvs), and
+    # from Linux 6.5 a thread waiting in io_uring_enter with requests
+    # outstanding counts as I/O wait: an idle loop showed as 100% iowait.
+    # From 6.15 the kernel can be told not to count it.
+    async def idle(seconds):
+        server = await asyncio.start_server(lambda r, w: None, HOST, 0)
+        await asyncio.sleep(0.1)
+        before = _iowait_ticks()
+        await asyncio.sleep(seconds)
+        ticks = _iowait_ticks() - before
+        server.close()
+        return ticks, asyncio.get_running_loop()._core._no_iowait
+
+    loop = ringloop.new_event_loop(backend="auto")
+    try:
+        if loop.backend != "uring":
+            pytest.skip("io_uring not available here")
+    finally:
+        loop.close()
+    seconds = 0.5
+    others, _ = ringloop.run(idle(seconds), backend="epoll")  # the rest of the machine
+    ticks, no_iowait = ringloop.run(idle(seconds), backend="uring")
+    if not no_iowait:
+        pytest.skip("this kernel counts io_uring waits as I/O wait (before Linux 6.15)")
+    hz = os.sysconf("SC_CLK_TCK")
+    assert ticks - others < 0.3 * seconds * hz, f"{ticks} iowait ticks (epoll loop: {others})"
+
+
 def test_more_requests_than_the_submission_queue_holds(backend):
     if backend != "uring":
         pytest.skip("io_uring only")

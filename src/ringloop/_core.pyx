@@ -179,6 +179,7 @@ cdef extern from "ll_uring.h" nogil:
     ctypedef struct ll_ring:
         int fd
         unsigned flags
+        unsigned enter_wait_flags
         unsigned buf_size
         unsigned spill_n
         unsigned long spilled
@@ -1778,6 +1779,11 @@ cdef class Core:
     def live_count(self):
         """Transports and listeners the core still holds (0 when idle)."""
         return len(self.live)
+
+    @property
+    def _no_iowait(self):
+        """The ring's waits are not counted as I/O wait (Linux 6.15)."""
+        return self.uring and self.ring.fd >= 0 and self.ring.enter_wait_flags != 0
 
     cdef inline void _submit_now(self) noexcept:
         """Hand queued requests to the kernel without waiting for the turn

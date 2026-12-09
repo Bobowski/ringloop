@@ -304,8 +304,9 @@ thread runs it, the thread calling into it. That thread is the loop's
 - From about Linux 6.5, a thread waiting in `io_uring_enter` while it has
   requests outstanding counts as I/O wait, and a loop always has some (its
   recvs and accepts). An idle loop thread therefore shows up to 100% iowait
-  in `top` and in monitoring; the CPU is idle. Newer kernels have
-  `IORING_ENTER_NO_IOWAIT` to turn this off; the loop does not use it yet.
+  in `top` and in monitoring; the CPU is idle. From 6.15
+  (`IORING_FEAT_NO_IOWAIT`) the loop's waits carry `IORING_ENTER_NO_IOWAIT`
+  and are not counted; on 6.5 to 6.14 the iowait remains.
 - Ubuntu's 6.8 kernels (seen: 6.8.0-1070-azure, GitHub's `ubuntu-22.04`
   runners) carry a backport of the buffer ring registration in which the
   test of the reserved bytes is inverted (`!memchr_inv(reg.resv, ...)`): the

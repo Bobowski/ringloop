@@ -27,6 +27,7 @@
 typedef struct {
     int fd;
     unsigned flags;            /* setup flags the kernel accepted */
+    unsigned enter_wait_flags; /* added to io_uring_enter calls that wait (LL_ENTER_NO_IOWAIT) */
     /* submission queue */
     unsigned *sq_khead, *sq_ktail;
     unsigned sq_mask, sq_entries, sq_tail; /* sq_tail: local, published on submit */
@@ -111,6 +112,11 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
     r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
     if (r->fd < 0) return -errno;
     r->flags = p.flags;
+    /* A loop always has requests outstanding (its recvs and accepts), and
+     * from Linux 6.5 a thread waiting in io_uring_enter with requests
+     * outstanding counts as waiting for I/O: an idle loop thread showed as
+     * 100% iowait. Kernels that can (6.15) are told not to count it. */
+    r->enter_wait_flags = (p.features & LL_FEAT_NO_IOWAIT) ? LL_ENTER_NO_IOWAIT : 0;
     ll_init_step = "mmap of the rings";
 
     r->ring_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
@@ -289,9 +295,9 @@ static inline int ll_submit_and_wait(ll_ring *r, unsigned wait, int64_t timeout_
         struct ll_getevents_arg arg;
         memset(&arg, 0, sizeof arg);
         arg.ts = (uint64_t)(uintptr_t)&ts;
-        rc = ll__enter(r, n, wait, LL_ENTER_GETEVENTS | LL_ENTER_EXT_ARG, &arg, sizeof arg);
+        rc = ll__enter(r, n, wait, LL_ENTER_GETEVENTS | LL_ENTER_EXT_ARG | r->enter_wait_flags, &arg, sizeof arg);
     } else {
-        rc = ll__enter(r, n, wait, LL_ENTER_GETEVENTS, NULL, 0);
+        rc = ll__enter(r, n, wait, LL_ENTER_GETEVENTS | (wait ? r->enter_wait_flags : 0), NULL, 0);
     }
     if (rc < 0) {
         if (errno == EINTR) return 1;
