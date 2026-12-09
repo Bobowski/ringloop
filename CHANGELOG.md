@@ -18,7 +18,8 @@ The versions follow semantic versioning. The public interface is what
 - io_uring on Linux 6.15 and newer: an idle loop thread no longer shows as
   100% I/O wait in `top` and in monitoring. The loop's waits carry
   `IORING_ENTER_NO_IOWAIT` where the kernel offers it (6.5 to 6.14 still
-  count the wait as I/O wait).
+  count the wait as I/O wait). `RINGLOOP_IOWAIT=1` keeps the old accounting
+  (the kernel also raises the CPU frequency after an I/O wait).
 - A callback that another thread posts to a sleeping loop
   (`call_soon_threadsafe`, the end of a `run_in_executor` call) runs in the
   turn it wakes the loop for, as under asyncio. It ran one turn later,

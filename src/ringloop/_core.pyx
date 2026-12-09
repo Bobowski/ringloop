@@ -179,7 +179,10 @@ cdef extern from "ll_uring.h" nogil:
     ctypedef struct ll_ring:
         int fd
         unsigned flags
+        unsigned features
         unsigned enter_wait_flags
+        unsigned seen_wait_flags
+        unsigned seen_nowait_flags
         unsigned buf_size
         unsigned spill_n
         unsigned long spilled
@@ -1553,6 +1556,15 @@ cdef inline double monotonic() noexcept nogil:
 cdef int uring_available = -1
 
 
+cdef int _ring_options(ll_ring *ring) except -1:
+    """Settings read when a ring is set up. RINGLOOP_IOWAIT=1: the loop's
+    waits are counted as I/O wait, as before Linux 6.15 (the kernel's
+    iowait accounting also drives the CPU frequency boost after a wait)."""
+    if os.environ.get("RINGLOOP_IOWAIT") == "1":
+        ring.enter_wait_flags = 0
+    return 0
+
+
 cdef bint _uring_available():
     """Whether this process can create a ring at all (asked once)."""
     global uring_available
@@ -1741,6 +1753,7 @@ cdef class Core:
         if self.want != "epoll":
             rc = ll_ring_init(&self.ring, RING_ENTRIES, RECV_BUFS, RECV_BUF_SIZE)
             if rc == 0:
+                _ring_options(&self.ring)
                 self.uring = True
                 self.ring_thread = ll_thread_token()
             elif self.want == "uring":
@@ -1780,10 +1793,14 @@ cdef class Core:
         """Transports and listeners the core still holds (0 when idle)."""
         return len(self.live)
 
-    @property
-    def _no_iowait(self):
-        """The ring's waits are not counted as I/O wait (Linux 6.15)."""
-        return self.uring and self.ring.fd >= 0 and self.ring.enter_wait_flags != 0
+    def _ring_flags(self):
+        """Tests: `(features, waiting, not waiting)` of the ring: the
+        IORING_FEAT_* bits the kernel reported, and every io_uring_enter
+        flag the loop's own waits and non-waiting turns have passed so far.
+        None without a ring."""
+        if not self.uring or self.ring.fd < 0:
+            return None
+        return self.ring.features, self.ring.seen_wait_flags, self.ring.seen_nowait_flags
 
     cdef inline void _submit_now(self) noexcept:
         """Hand queued requests to the kernel without waiting for the turn
@@ -1854,6 +1871,7 @@ cdef class Core:
         # request names any descriptor, so held ones can be closed.
         ll_ring_close(&self.ring)
         self.ring = fresh
+        _ring_options(&self.ring)
         self.ring_thread = ll_thread_token()
         self.epoll_armed = False
         self.epoll_ready = False

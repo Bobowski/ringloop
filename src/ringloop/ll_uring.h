@@ -27,7 +27,10 @@
 typedef struct {
     int fd;
     unsigned flags;            /* setup flags the kernel accepted */
+    unsigned features;         /* IORING_FEAT_* the kernel reported */
     unsigned enter_wait_flags; /* added to io_uring_enter calls that wait (LL_ENTER_NO_IOWAIT) */
+    unsigned seen_wait_flags;  /* tests: every flag a waiting ll_submit_and_wait passed */
+    unsigned seen_nowait_flags; /* tests: likewise, for the calls that do not wait */
     /* submission queue */
     unsigned *sq_khead, *sq_ktail;
     unsigned sq_mask, sq_entries, sq_tail; /* sq_tail: local, published on submit */
@@ -112,6 +115,7 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
     r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
     if (r->fd < 0) return -errno;
     r->flags = p.flags;
+    r->features = p.features;
     /* A loop always has requests outstanding (its recvs and accepts), and
      * from Linux 6.5 a thread waiting in io_uring_enter with requests
      * outstanding counts as waiting for I/O: an idle loop thread showed as
@@ -290,15 +294,18 @@ static inline int ll_submit_and_wait(ll_ring *r, unsigned wait, int64_t timeout_
     unsigned n = ll_sq_pending(r);
     atomic_store_explicit((_Atomic unsigned *)r->sq_ktail, r->sq_tail, memory_order_release);
     int rc;
+    unsigned flags = LL_ENTER_GETEVENTS | (wait ? r->enter_wait_flags : 0);
     if (wait && timeout_ns >= 0) {
         struct ll_timespec ts = {.tv_sec = timeout_ns / 1000000000LL, .tv_nsec = timeout_ns % 1000000000LL};
         struct ll_getevents_arg arg;
         memset(&arg, 0, sizeof arg);
         arg.ts = (uint64_t)(uintptr_t)&ts;
-        rc = ll__enter(r, n, wait, LL_ENTER_GETEVENTS | LL_ENTER_EXT_ARG | r->enter_wait_flags, &arg, sizeof arg);
+        flags |= LL_ENTER_EXT_ARG;
+        rc = ll__enter(r, n, wait, flags, &arg, sizeof arg);
     } else {
-        rc = ll__enter(r, n, wait, LL_ENTER_GETEVENTS | (wait ? r->enter_wait_flags : 0), NULL, 0);
+        rc = ll__enter(r, n, wait, flags, NULL, 0);
     }
+    if (wait) r->seen_wait_flags |= flags; else r->seen_nowait_flags |= flags;
     if (rc < 0) {
         if (errno == EINTR) return 1;
         if (errno != ETIME && errno != EBUSY && errno != EAGAIN) return -errno;

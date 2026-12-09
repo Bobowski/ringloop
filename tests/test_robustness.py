@@ -93,16 +93,71 @@ def test_backend_probe_on_another_thread_then_run(backend):
         loop.close()
 
 
+FEAT_NO_IOWAIT = 1 << 17    # IORING_FEAT_NO_IOWAIT (Linux 6.15)
+ENTER_GETEVENTS = 1 << 0
+ENTER_NO_IOWAIT = 1 << 7    # IORING_ENTER_NO_IOWAIT; an older kernel refuses it with EINVAL
+
+
+def _uring_or_skip():
+    loop = ringloop.new_event_loop(backend="auto")
+    try:
+        if loop.backend != "uring":
+            pytest.skip("io_uring not available here")
+    finally:
+        loop.close()
+
+
+def _enter_flags():
+    """Run a loop through waiting turns and non-waiting turns, with a
+    request outstanding (a listening socket), and return the ring's
+    `(features, flags of waiting enters, flags of the others)`."""
+    async def main():
+        loop = asyncio.get_running_loop()
+        server = await asyncio.start_server(lambda r, w: None, HOST, 0)
+        for _ in range(3):
+            await asyncio.sleep(0.005)       # the loop waits in io_uring_enter
+        for _ in range(3):
+            await asyncio.sleep(0)           # a turn with work ready does not wait
+        server.close()
+        return loop._core._ring_flags()
+
+    return ringloop.run(main(), backend="uring")
+
+
+def test_waits_carry_no_iowait_exactly_when_the_kernel_offers_it():
+    # A loop always has requests outstanding (its accepts and recvs), and
+    # from Linux 6.5 a thread waiting in io_uring_enter with requests
+    # outstanding counts as I/O wait: an idle loop showed as 100% iowait.
+    # From 6.15 (IORING_FEAT_NO_IOWAIT) a waiting enter can say not to count
+    # it. A kernel without the feature answers EINVAL to the unknown flag,
+    # so it must never be passed there; a call that does not wait has no
+    # use for it.
+    _uring_or_skip()
+    features, waiting, not_waiting = _enter_flags()
+    assert waiting & ENTER_GETEVENTS and not_waiting & ENTER_GETEVENTS  # both kinds ran
+    assert bool(waiting & ENTER_NO_IOWAIT) == bool(features & FEAT_NO_IOWAIT)
+    assert not not_waiting & ENTER_NO_IOWAIT
+
+
+def test_iowait_accounting_can_be_kept(monkeypatch):
+    # RINGLOOP_IOWAIT=1 (read when a ring is set up): the flag is never
+    # passed, as on a kernel without the feature, and the loop works.
+    _uring_or_skip()
+    monkeypatch.setenv("RINGLOOP_IOWAIT", "1")
+    features, waiting, not_waiting = _enter_flags()
+    assert waiting & ENTER_GETEVENTS and not_waiting & ENTER_GETEVENTS
+    assert not (waiting | not_waiting) & ENTER_NO_IOWAIT
+
+
 def _iowait_ticks():
     with open("/proc/stat") as f:
         return int(f.readline().split()[5])  # cpu  user nice system idle iowait ...
 
 
+@pytest.mark.skipif(os.environ.get("RINGLOOP_TEST_IOWAIT") != "1",
+                    reason="measures system-wide /proc/stat: set RINGLOOP_TEST_IOWAIT=1 on a quiet machine")
 def test_an_idle_ring_is_not_counted_as_io_wait():
-    # A loop always has requests outstanding (its accepts and recvs), and
-    # from Linux 6.5 a thread waiting in io_uring_enter with requests
-    # outstanding counts as I/O wait: an idle loop showed as 100% iowait.
-    # From 6.15 the kernel can be told not to count it.
+    # The effect itself, opt-in: other processes' I/O wait counts too.
     async def idle(seconds):
         server = await asyncio.start_server(lambda r, w: None, HOST, 0)
         await asyncio.sleep(0.1)
@@ -110,18 +165,14 @@ def test_an_idle_ring_is_not_counted_as_io_wait():
         await asyncio.sleep(seconds)
         ticks = _iowait_ticks() - before
         server.close()
-        return ticks, asyncio.get_running_loop()._core._no_iowait
+        flags = asyncio.get_running_loop()._core._ring_flags()
+        return ticks, flags
 
-    loop = ringloop.new_event_loop(backend="auto")
-    try:
-        if loop.backend != "uring":
-            pytest.skip("io_uring not available here")
-    finally:
-        loop.close()
+    _uring_or_skip()
     seconds = 0.5
     others, _ = ringloop.run(idle(seconds), backend="epoll")  # the rest of the machine
-    ticks, no_iowait = ringloop.run(idle(seconds), backend="uring")
-    if not no_iowait:
+    ticks, (features, _, _) = ringloop.run(idle(seconds), backend="uring")
+    if not features & FEAT_NO_IOWAIT:
         pytest.skip("this kernel counts io_uring waits as I/O wait (before Linux 6.15)")
     hz = os.sysconf("SC_CLK_TCK")
     assert ticks - others < 0.3 * seconds * hz, f"{ticks} iowait ticks (epoll loop: {others})"

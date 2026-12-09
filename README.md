@@ -191,7 +191,7 @@ a pre-fork server) share the connections evenly on both backends. After
 - On Linux 6.5 to 6.14 an idle loop thread can show as I/O wait in `top`:
   the kernel counts a thread waiting in io_uring with requests outstanding
   as waiting for I/O. The CPU is idle. From 6.15 the loop tells the kernel
-  not to count it.
+  not to count it (`RINGLOOP_IOWAIT=1` keeps the accounting).
 - A loop creates its ring when it opens its first socket. A program that
   only runs timers, tasks or subprocesses never creates one.
 
