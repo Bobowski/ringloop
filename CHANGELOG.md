@@ -6,6 +6,16 @@ The versions follow semantic versioning. The public interface is what
 `python -m ringloop` and `ringloop.pytest_plugin`. Everything else,
 `ringloop._core` included, can change in any release.
 
+## Unreleased
+
+- io_uring: a half-closed connection that the protocol keeps open made the
+  loop spin at full CPU until the connection ended. asyncio's
+  `StreamReaderProtocol` keeps every plain connection open this way, so a
+  `start_server` handler that read to the client's EOF and then waited (or a
+  client that sent `shutdown(SHUT_WR)` and nothing else) cost a core. A poll
+  always reports `POLLRDHUP`, which stays set on such a socket; the loop now
+  watches it for errors and hang-ups in its epoll set instead.
+
 ## 1.0.1
 
 Fixes found by comparing the loop with uvloop, rloop and the io_uring

@@ -491,10 +491,34 @@ cdef class Transport:
         elif mask & POLLHUP:
             self._force_close(None)
         else:
-            # Only the peer's end of input so far: wait for the rest.
-            ll_prep_poll(&self.core.ring, self.fd, 0, ud_of(self, OP_HUP))
-            self.hup_armed = True
-            self.ops += 1
+            # Only the peer's end of input so far: wait for the rest. Not
+            # with another poll: io_uring always reports POLLRDHUP (it
+            # cannot be left out of the mask), and on a half-closed socket
+            # it stays set, so the poll would complete at once, every turn,
+            # and the idle loop would spin. In the core's epoll set an
+            # empty interest mask reports errors and hang-ups only.
+            self._watch_hangup()
+
+    cdef _watch_hangup(self):
+        """uring: watch the socket for an error or a hang-up only, in the
+        core's epoll set (events 0); `Core._epoll_turn` hands what it
+        reports to `_on_epoll`, which closes the connection."""
+        cdef epoll_event ev
+        cdef int err
+        if self.in_epoll or self.closed:
+            return
+        ev.events = 0
+        ev.data.u64 = 0
+        ev.data.fd = self.fd
+        if epoll_ctl(self.core.epfd, EPOLL_CTL_ADD, self.fd, &ev) < 0:
+            # EEXIST: an add_reader/add_writer registration for this number
+            # outlived its file (see _watch_remove); the socket's own takes
+            # its place, as under the epoll backend.
+            if errno != EEXIST or epoll_ctl(self.core.epfd, EPOLL_CTL_MOD, self.fd, &ev) < 0:
+                err = errno
+                self._force_close(os_error(err))
+                return
+        self.in_epoll = True
 
     cdef _after_hup(self):
         if not self.closed:
@@ -1231,6 +1255,12 @@ cdef class Transport:
                 if self.ops > 0:
                     ll_prep_cancel_fd(&core.ring, self.fd, OP_IGNORE)
                     self.cancel_sent = True
+                if self.in_epoll:
+                    # The hang-up watch of a half-closed connection
+                    # (_watch_hangup): a hang-up is level-triggered and
+                    # would wake the loop every turn until the socket closes.
+                    self.in_epoll = False
+                    epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
             self.closed = True
             self.sendfile_active = False
             waiter, self.wwaiter = self.wwaiter, None
@@ -2050,8 +2080,12 @@ cdef class Core:
         # overwritten when the transport took the socket: the registration is
         # the transport's, leave it alone. Under io_uring transports have
         # none here, so the registration is the watch's own and must go
-        # (left behind, a level-triggered event would fire every turn).
-        if not self.closed and (self.uring or fd not in self.fds):
+        # (left behind, a level-triggered event would fire every turn),
+        # unless a half-closed connection's hang-up watch has taken it over
+        # (Transport._watch_hangup).
+        holder = self.fds.get(fd)
+        if not self.closed and (holder is None or (
+                self.uring and not (type(holder) is Transport and (<Transport>holder).in_epoll))):
             self._watch_sync(fd, ent[0] is not None, ent[1] is not None, True)
         return True
 
@@ -2365,7 +2399,17 @@ cdef class Core:
                     if c_read(fd, &drained, sizeof(drained)) < 0:
                         pass  # already drained
                     continue
-                obj = fds.get(fd) if native else None
+                obj = fds.get(fd)
+                if obj is not None and not native:
+                    # io_uring: a transport is in this set only for its
+                    # hang-up watch (_watch_hangup), and then reports only
+                    # errors and hang-ups. Anything else on its number is an
+                    # add_reader/add_writer registration (below).
+                    if (type(obj) is Transport and (<Transport>obj).in_epoll
+                            and ev & (EPOLLERR | EPOLLHUP)):
+                        ev &= EPOLLERR | EPOLLHUP
+                    else:
+                        obj = None
                 if obj is not None:
                     if type(obj) is Transport:
                         t = <Transport>obj

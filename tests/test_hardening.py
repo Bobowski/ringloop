@@ -254,6 +254,68 @@ def test_a_half_closed_connection_is_released_when_the_other_half_ends(backend, 
     run(main(), backend)
 
 
+def test_a_kept_half_closed_connection_lets_the_loop_sleep(backend):
+    # A poll on io_uring always reports POLLRDHUP, and a half-closed socket
+    # keeps it set: watching such a connection for the end of its other half
+    # with a poll completed it at once, every turn, and the idle loop spun.
+    async def main():
+        loop = asyncio.get_running_loop()
+
+        def keeper():
+            proto = Recorder()
+            proto.keep_open = True
+            return proto
+
+        transport, proto, peer = await _pair(loop, keeper)
+        peer.shutdown(socket.SHUT_WR)
+        await asyncio.wait_for(proto.eof, 5)
+        await asyncio.sleep(0.05)
+        before = loop._core.turns
+        await asyncio.sleep(0.3)
+        turns = loop._core.turns - before
+        # Still usable for writing, and still closed when the other half ends.
+        transport.write(b"late answer")
+        await asyncio.sleep(0.05)
+        assert peer.recv(100) == b"late answer"
+        transport.write_eof()
+        await asyncio.wait_for(proto.lost, 5)
+        peer.close()
+        assert turns < 50, f"{turns} turns in 0.3 s of idling"
+
+    run(main(), backend)
+
+
+def test_a_stream_server_waiting_after_the_clients_eof_lets_the_loop_sleep(backend):
+    # asyncio's StreamReaderProtocol keeps every plain connection half-open
+    # (eof_received() returns true): a handler that reads to the end and
+    # then takes its time to answer is the common case of the spin above.
+    async def main():
+        loop = asyncio.get_running_loop()
+        idle = loop.create_future()
+
+        async def handle(reader, writer):
+            data = await reader.read()
+            before = loop._core.turns
+            await asyncio.sleep(0.3)
+            idle.set_result(loop._core.turns - before)
+            writer.write(data[::-1])
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(handle, HOST, 0)
+        reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname()[:2])
+        writer.write(b"request")
+        writer.write_eof()
+        assert await asyncio.wait_for(reader.read(), 5) == b"tseuqer"
+        writer.close()
+        server.close()
+        await server.wait_closed()
+        turns = await idle
+        assert turns < 50, f"{turns} turns in 0.3 s of idling"
+
+    run(main(), backend)
+
+
 def test_input_before_a_reset_is_delivered_after_a_pause(backend):
     async def main():
         loop = asyncio.get_running_loop()
