@@ -33,6 +33,11 @@ The versions follow semantic versioning. The public interface is what
   handed to it never got `connection_lost()` (a `StreamWriter.start_tls()`
   that failed left its reader waiting). As under asyncio, it now gets
   exactly one.
+- `resume_reading()` on a connection whose protocol kept it open after the
+  peer's end of input delivers `eof_received()` again, as asyncio's
+  transports do (they read the socket again). `start_tls()` on such a
+  connection now fails at once instead of waiting for the handshake
+  timeout (60 s by default).
 - Typing: the compiled engine has a type stub (`ringloop/_core.pyi`), and
   type checkers see `ringloop.Loop` on every platform. Pyright reported
   every method of a `ringloop.Loop` (`call_soon`, `create_server`, ...) as

@@ -317,6 +317,37 @@ def test_a_stream_server_waiting_after_the_clients_eof_lets_the_loop_sleep(backe
     run(main(), backend)
 
 
+def test_start_tls_on_a_kept_half_closed_connection_fails_at_once(backend, tls):
+    # The peer has ended its input, so it can never answer a handshake.
+    # asyncio's resumed transport reads the socket again, meets the end,
+    # and the handshake fails at once; ringloop waited for the handshake
+    # timeout (60 s by default), and the protocol never heard
+    # connection_lost().
+    _, client_ctx = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+
+        def keeper():
+            proto = Recorder()
+            proto.keep_open = True
+            return proto
+
+        transport, proto, peer = await _pair(loop, keeper)
+        peer.shutdown(socket.SHUT_WR)
+        await asyncio.wait_for(proto.eof, 5)
+        with pytest.raises((ConnectionError, ssl.SSLError)):
+            await asyncio.wait_for(
+                loop.start_tls(transport, proto, client_ctx, server_hostname="localhost"), 5)
+        await asyncio.wait_for(proto.lost, 5)
+        await asyncio.sleep(0.05)
+        peer.close()
+        assert len([e for e in proto.events if isinstance(e, tuple) and e[0] == "lost"]) == 1
+        assert loop._core.live_count() == 0
+
+    run(main(), backend)
+
+
 def test_a_failed_start_tls_reports_connection_lost_once(backend, tls):
     # start_tls() takes over a protocol that has had connection_made(): it
     # is owed exactly one connection_lost(), handshake or not (asyncio:

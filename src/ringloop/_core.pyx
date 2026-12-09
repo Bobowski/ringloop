@@ -766,7 +766,24 @@ cdef class Transport:
         if self.stash is not None or self.stash_eof or self.stash_err:
             self.loop.call_soon(self._resume_stash, context=self.ctx)
         else:
+            if self.eof_in and not self.lost_scheduled:
+                self._read_eof_again()
             self._arm_recv()
+
+    cdef _read_eof_again(self):
+        """resume_reading() after the end of input, on a connection the
+        protocol kept open. Under asyncio a resumed transport reads the
+        socket again, which reports the end again, so the protocol (often a
+        new one: start_tls() pauses, swaps the protocol and resumes) hears
+        eof_received() once more. Without this a TLS handshake started on
+        such a connection would wait for its timeout."""
+        cdef Core core = self.core
+        self.eof_in = False
+        if core.uring and self.in_epoll:
+            # The hang-up watch (_watch_hangup) is for a connection that no
+            # longer reads; the recv armed next reports the end, or an error.
+            self.in_epoll = False
+            epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
 
     def is_reading(self):
         if not self.started:
