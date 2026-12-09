@@ -3163,6 +3163,12 @@ cdef class LoopCore:
 
         self._core._poll(timeout)
 
+        if ll_load_int(&self.posted):
+            # What another thread posted while the loop slept (that is what
+            # woke it) runs in this turn, as under asyncio, not one turn and
+            # one more system call later.
+            self._drain_inbox()
+
         if PyList_GET_SIZE(timers):
             now = monotonic()
             while PyList_GET_SIZE(timers):

@@ -139,6 +139,37 @@ def test_stop_from_another_thread_wakes_an_idle_loop(backend):
         loop.close()
 
 
+def test_a_post_from_another_thread_runs_in_the_turn_it_wakes(backend):
+    # The run_in_executor pattern: another thread posts a callback to an
+    # idle loop and waits for it. The post wakes the loop, and the callback
+    # runs in that same turn (as under asyncio), not in a second turn that
+    # costs one more system call.
+    async def main():
+        loop = asyncio.get_running_loop()
+        await loop.create_server(asyncio.Protocol, HOST, 0)  # a ring, if io_uring
+        ran = threading.Event()
+        rounds = 50
+        done = loop.create_future()
+
+        def poster():
+            for _ in range(rounds):
+                ran.clear()
+                time.sleep(0.002)  # the loop is asleep in the kernel by now
+                loop.call_soon_threadsafe(ran.set)
+                assert ran.wait(5)
+            loop.call_soon_threadsafe(done.set_result, None)
+
+        before = loop._core.turns
+        thread = threading.Thread(target=poster)
+        thread.start()
+        await done
+        thread.join()
+        turns = loop._core.turns - before
+        assert turns <= rounds * 1.2 + 2, f"{turns} turns for {rounds} wake-ups"
+
+    run(main(), backend)
+
+
 def test_transport_calls_from_another_thread_are_refused_while_it_runs(backend):
     async def main():
         loop = asyncio.get_running_loop()

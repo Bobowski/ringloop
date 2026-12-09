@@ -19,6 +19,10 @@ The versions follow semantic versioning. The public interface is what
   100% I/O wait in `top` and in monitoring. The loop's waits carry
   `IORING_ENTER_NO_IOWAIT` where the kernel offers it (6.5 to 6.14 still
   count the wait as I/O wait).
+- A callback that another thread posts to a sleeping loop
+  (`call_soon_threadsafe`, the end of a `run_in_executor` call) runs in the
+  turn it wakes the loop for, as under asyncio. It ran one turn later,
+  which cost one more `io_uring_enter` or `epoll_wait` per wake-up.
 
 ## 1.0.1
 
