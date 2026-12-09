@@ -31,19 +31,25 @@ def script(code, *args, env=None, timeout=60):
 
 def test_workers_that_share_a_listening_socket_share_the_connections(backend):
     # `uvicorn --workers N` and its like: every worker accepts on the socket
-    # the parent bound. No worker may take all the connections.
+    # the parent bound. A busy worker must leave the connections to the idle
+    # ones. Each request blocks its worker for 10 ms, so the split shows what
+    # the loop's accept does. With requests that only wait, every worker is
+    # idle, and under epoll the worker that the scheduler runs first takes
+    # the whole queue: on a loaded machine one worker then got 2 of 90.
     out = script("""
-        import asyncio, os, socket, sys, threading, collections
+        import asyncio, os, socket, sys, threading, time, collections
         import ringloop
         sock = socket.socket(); sock.bind(("127.0.0.1", 0)); sock.listen(128)
         port = sock.getsockname()[1]
+        ready_r, ready_w = os.pipe()
         class Pid(asyncio.Protocol):
             def connection_made(self, transport):
-                asyncio.get_running_loop().call_later(0.01, self.answer, transport)  # a request that takes a while
-            def answer(self, transport):
+                time.sleep(0.01)  # a request that keeps the worker busy
                 transport.write(str(os.getpid()).encode()); transport.close()
         async def serve():
             await asyncio.get_running_loop().create_server(Pid, sock=sock)
+            await asyncio.sleep(0)  # one turn: the accept is in the kernel
+            os.write(ready_w, b"!")
             await asyncio.sleep(3600)
         workers = []
         for _ in range(3):
@@ -51,7 +57,9 @@ def test_workers_that_share_a_listening_socket_share_the_connections(backend):
             if pid == 0:
                 ringloop.run(serve(), backend=sys.argv[1]); os._exit(0)
             workers.append(pid)
-        import time; time.sleep(0.5)
+        ready = b""
+        while len(ready) < 3:
+            ready += os.read(ready_r, 3)
         answers = []
         def client():
             for _ in range(10):
@@ -64,9 +72,9 @@ def test_workers_that_share_a_listening_socket_share_the_connections(backend):
         print(sorted(collections.Counter(answers).values()))
     """, backend)
     shares = eval(out)
-    # With the defect one worker served all 90. How even the split is depends
-    # on the machine; that every worker gets a real share does not.
-    assert len(shares) == 3 and sum(shares) == 90 and min(shares) >= 3, shares
+    # With the defect (a multishot accept) one worker served all 90. Without
+    # it the split is 30 each, give or take one, also with the CPUs busy.
+    assert len(shares) == 3 and sum(shares) == 90 and min(shares) >= 15, shares
 
 
 # -- fork ----------------------------------------------------------------------------
