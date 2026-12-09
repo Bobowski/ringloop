@@ -6,7 +6,7 @@ The versions follow semantic versioning. The public interface is what
 `python -m ringloop` and `ringloop.pytest_plugin`. Everything else,
 `ringloop._core` included, can change in any release.
 
-## Unreleased
+## 1.1.0
 
 - io_uring: a half-closed connection that the protocol keeps open made the
   loop spin at full CPU until the connection ended. asyncio's
