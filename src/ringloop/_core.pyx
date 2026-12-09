@@ -496,8 +496,9 @@ cdef class Transport:
             self._force_close(None)
         else:
             # Only the peer's end of input so far: wait for the rest. Not
-            # with another poll: io_uring always reports POLLRDHUP (it
-            # cannot be left out of the mask), and on a half-closed socket
+            # with another poll: io_uring ORs POLLRDHUP, POLLERR, POLLHUP and
+            # POLLNVAL into every poll mask (IO_POLL_UNMASK in
+            # io_uring/poll.c, Linux 6.1 to 6.17), and on a half-closed socket
             # it stays set, so the poll would complete at once, every turn,
             # and the idle loop would spin. In the core's epoll set an
             # empty interest mask reports errors and hang-ups only.

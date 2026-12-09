@@ -193,9 +193,11 @@ thread runs it, the thread calling into it. That thread is the loop's
   nothing needs cancelling. The cost is one request per connection, none
   per message. After the end of input, a connection the protocol keeps
   open (`eof_received()` returned true) is watched for an error or a
-  hang-up in the core's epoll set, with an empty interest mask: an io_uring
-  poll always reports `POLLRDHUP`, which stays set on a half-closed socket,
-  so a poll would complete at once, every turn.
+  hang-up in the core's epoll set, with an empty interest mask. Not with a
+  poll: the kernel ORs `EPOLLERR | EPOLLHUP | EPOLLNVAL | EPOLLRDHUP` into
+  the mask of every io_uring poll (`IO_POLL_UNMASK` in `io_uring/poll.c`,
+  checked in 6.1, 6.6, 6.12 and 6.17), and `POLLRDHUP` stays set on a
+  half-closed socket, so a poll would complete at once, every turn.
 - **Stopping settles.** When `stop()` ends the run, the loop sends what the
   last turn wrote and takes the completions of what it closed, so those
   sockets are closed when `run_until_complete()` returns. Under asyncio a

@@ -12,8 +12,9 @@ The versions follow semantic versioning. The public interface is what
   loop spin at full CPU until the connection ended. asyncio's
   `StreamReaderProtocol` keeps every plain connection open this way, so a
   `start_server` handler that read to the client's EOF and then waited (or a
-  client that sent `shutdown(SHUT_WR)` and nothing else) cost a core. A poll
-  always reports `POLLRDHUP`, which stays set on such a socket; the loop now
+  client that sent `shutdown(SHUT_WR)` and nothing else) cost a core. The
+  kernel adds `POLLRDHUP` to every io_uring poll mask (`IO_POLL_UNMASK` in
+  `io_uring/poll.c`), and it stays set on such a socket; the loop now
   watches it for errors and hang-ups in its epoll set instead.
 - io_uring on Linux 6.15 and newer: an idle loop thread no longer shows as
   100% I/O wait in `top` and in monitoring. The loop's waits carry
