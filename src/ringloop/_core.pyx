@@ -79,9 +79,13 @@ cdef extern from "Python.h":
     PyFrameObject *PyThreadState_GetFrame(PyThreadState *tstate)
     int PyContext_Enter(object ctx) except -1
     int PyContext_Exit(object ctx) except -1
-    # The same two, on a borrowed pointer (no temporary reference).
+    # The same two, and some bytes macros, on a borrowed pointer (no temporary
+    # reference).
     int context_enter "PyContext_Enter"(PyObject *ctx) except -1
     int context_exit "PyContext_Exit"(PyObject *ctx) except -1
+    bint is_bytes "PyBytes_CheckExact"(PyObject *o)
+    Py_ssize_t bytes_size "PyBytes_GET_SIZE"(PyObject *o)
+    char *bytes_data "PyBytes_AS_STRING"(PyObject *o)
     object PyContext_CopyCurrent()
     object PyContext_Copy(object ctx)
     int PyErr_CheckSignals() except -1
@@ -1146,17 +1150,17 @@ cdef class Transport:
         cdef Py_ssize_t i, n, total = 0
         cdef char *q
         for i in range(count):
-            if not PyBytes_CheckExact(<object>items[i]):
+            if not is_bytes(items[i]):
                 return False
-            total += PyBytes_GET_SIZE(<object>items[i])
+            total += bytes_size(items[i])
         if total == 0:
             return True
         if total > self.cur.cap - self.cur.len:
             out_grow(&self.cur, total)
         q = self.cur.p + self.cur.len
         for i in range(count):
-            n = PyBytes_GET_SIZE(<object>items[i])
-            memcpy(q, PyBytes_AS_STRING(<object>items[i]), n)
+            n = bytes_size(items[i])
+            memcpy(q, bytes_data(items[i]), n)
             q += n
         self.cur.len += total
         return True
