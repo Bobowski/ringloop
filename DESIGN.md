@@ -208,8 +208,7 @@ thread runs it, the thread calling into it. That thread is the loop's
   whenever a wait returns `EINTR`. That is what makes Ctrl-C (and
   `asyncio.Runner`'s SIGINT handling) work on an idle loop. A signal that
   lands between that check and the start of the wait causes no `EINTR`; its
-  handler then runs at the next wake-up (as under asyncio, whose window is
-  wider). `add_signal_handler` handlers are not affected: they go through a
+  handler then runs at the next wake-up, as under asyncio. `add_signal_handler` handlers are not affected: they go through a
   wake-up socket.
 - **Scheduling is two lists and a native heap.** `call_soon` appends to a
   list; a turn swaps it for an empty one and runs the batch, so callbacks

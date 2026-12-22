@@ -35,6 +35,9 @@ from .tls import SSLTransport
 logger = logging.getLogger("asyncio")
 
 _DEBUG_STACK_DEPTH = 10
+# What connect() on a non-blocking socket answers while it is under way (the
+# errnos of BlockingIOError and InterruptedError).
+_CONNECTING = frozenset((errno.EINPROGRESS, errno.EAGAIN, errno.EALREADY, errno.EINTR))
 _orphaned_wakeup_sockets = []  # see Loop._close_signal_socket
 
 # Every loop of the process, for the fork hook below. Plain weakrefs (no
@@ -842,11 +845,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             # address is useless without its scope).
             resolved = infos[0][4]
             address = resolved[:2] + tuple(address[2:]) if len(address) > 2 else resolved
-        try:
-            sock.connect(address)
+        err = sock.connect_ex(address)
+        if not err:
             return
-        except (BlockingIOError, InterruptedError):
-            pass
+        if err not in _CONNECTING:
+            raise OSError(err, os.strerror(err))
         future = self.create_future()
         fd = sock.fileno()
 
@@ -1049,11 +1052,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                         last = OSError(exc.errno, f"error while attempting to bind on address {laddr!r}: {str(exc).lower()}")
                 if not bound:
                     raise last or OSError(f"no matching local address with {family=} found")
-            if family in (socket.AF_INET, socket.AF_INET6) and type_ == socket.SOCK_STREAM:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            try:
-                sock.connect(address)
-            except (BlockingIOError, InterruptedError):
+            # connect_ex: a non-blocking TCP connect "fails" with EINPROGRESS
+            # every time, and an exception costs more than the system call.
+            # (TCP_NODELAY is set by Core.make_transport.)
+            err = sock.connect_ex(address)
+            if err in _CONNECTING:
                 future = self.create_future()
                 fd = sock.fileno()
 
@@ -1069,6 +1072,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 if err:
                     raise OSError(err, f"Connect call failed {address}")
+            elif err:
+                raise OSError(err, os.strerror(err))
             return sock
         except BaseException:
             sock.close()

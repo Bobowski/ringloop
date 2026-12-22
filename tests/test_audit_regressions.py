@@ -918,6 +918,45 @@ def test_unix_server_replaces_a_symlink_to_a_stale_socket(backend, tmp_path):
     run(main(), backend)
 
 
+def test_guard_tls_answer_to_a_half_closed_client_ends_cleanly(backend, tls):
+    """A client ends its TCP side without a close_notify and goes on reading
+    TLS. The answer written in eof_received() must arrive whole and end with
+    a close_notify (RFC 8446, 6.1), so the client knows that nothing is
+    missing. asyncio and uvloop lose the answer (December 2026)."""
+    server_ctx, client_ctx = tls
+    answer = b"answer" * 1000
+
+    class Srv(asyncio.Protocol):
+        def connection_made(self, tr):
+            self.tr = tr
+
+        def eof_received(self):
+            self.tr.write(answer)
+
+    def client(port):
+        raw = socket.create_connection((HOST, port), timeout=5)
+        with client_ctx.wrap_socket(raw, server_hostname="localhost",
+                                    suppress_ragged_eofs=False) as c:
+            c.sendall(b"request")
+            # SSLSocket.shutdown() would drop the TLS state: use another
+            # socket object on the same connection.
+            with socket.socket(fileno=os.dup(c.fileno())) as plain:
+                plain.shutdown(socket.SHUT_WR)
+            got = b""
+            while chunk := c.recv(65536):   # raises on an end without close_notify
+                got += chunk
+            return got
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        srv = await loop.create_server(Srv, HOST, 0, ssl=server_ctx)
+        port = srv.sockets[0].getsockname()[1]
+        assert await loop.run_in_executor(None, client, port) == answer
+        srv.close()
+
+    run(main(), backend)
+
+
 # -- New-feature correctness checks (4-ary timer heap, direct sendmsg) -------
 
 

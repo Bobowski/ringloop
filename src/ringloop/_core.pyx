@@ -68,6 +68,8 @@ cdef extern from "<errno.h>" nogil:
 cdef extern from "Python.h":
     ctypedef struct PyListObject:
         PyObject **ob_item
+    ctypedef struct PyTupleObject:
+        PyObject **ob_item  # an array in the struct
     ctypedef struct PyThreadState:
         pass
     ctypedef struct PyFrameObject:
@@ -210,6 +212,7 @@ cdef extern from "<sys/epoll.h>" nogil:
 
 cdef extern from "ll_sync.h" nogil:
     uint64_t ll_thread_token()
+    uint64_t ll_thread_id()
     void ll_add_ulong(unsigned long *p, unsigned long v)
     unsigned long ll_swap_ulong(unsigned long *p, unsigned long v)
     unsigned long ll_load_ulong(unsigned long *p)
@@ -303,6 +306,8 @@ DEF POOL_BYTES_MAX = 4194304 # 4 MiB cap on idle pooled output buffers per loop
 DEF HIGH_WATER = 65536
 DEF LOW_WATER = 16384
 DEF DIRECT_SEND_THRESHOLD = 16384  # epoll: direct send/sendmsg without copying
+DEF DIRECT_READ_MIN = 16384        # epoll: smallest protocol buffer that recv() fills directly
+DEF DIRECT_READS_MAX = 16          # ... and how many of them per event
 DEF FD_TABLE_INIT = 256
 DEF FD_TABLE_MAX = 65536
 DEF FD_KIND_NONE = 0
@@ -346,11 +351,10 @@ cdef inline void out_free(OutBuf *b) noexcept:
     b.len = b.off = b.cap = 0
 
 
-cdef inline int out_append(OutBuf *b, const char *p, Py_ssize_t n) except -1:
+cdef int out_grow(OutBuf *b, Py_ssize_t n) except -1:
+    """Make room for `n` more bytes."""
     cdef Py_ssize_t avail, need, cap
     cdef char *q
-    if n == 0:
-        return 0
     avail = b.len - b.off
     if n > PY_SSIZE_T_MAX - avail:
         raise MemoryError()
@@ -389,6 +393,14 @@ cdef inline int out_append(OutBuf *b, const char *p, Py_ssize_t n) except -1:
                     raise MemoryError()
                 b.p = q
                 b.cap = cap
+    return 0
+
+
+cdef inline int out_append(OutBuf *b, const char *p, Py_ssize_t n) except -1:
+    if n == 0:
+        return 0
+    if n > b.cap - b.len:  # also when there is no buffer: cap and len are 0
+        out_grow(b, n)
     memcpy(b.p + b.len, p, n)
     b.len += n
     return 0
@@ -419,7 +431,7 @@ cdef inline bint owned(Core core) noexcept:
     """This thread owns the loop: it is running it, or holds it for a call."""
     if core is None:
         return False
-    return ll_load_u64_relaxed(&core.owner) == ll_thread_token()
+    return ll_load_u64_relaxed(&core.owner) == ll_thread_id()
 
 
 class _TransportClass(asyncio.Transport):
@@ -1016,6 +1028,27 @@ cdef class Transport:
             PyBuffer_Release(&view)
         return 0
 
+    cdef bint _append_bytes(self, PyObject **items, Py_ssize_t count) except -1:
+        """Copy `count` pieces that are all exactly `bytes`; False, and nothing
+        done, if one is not."""
+        cdef Py_ssize_t i, n, total = 0
+        cdef char *q
+        for i in range(count):
+            if not PyBytes_CheckExact(<object>items[i]):
+                return False
+            total += PyBytes_GET_SIZE(<object>items[i])
+        if total == 0:
+            return True
+        if total > self.cur.cap - self.cur.len:
+            out_grow(&self.cur, total)
+        q = self.cur.p + self.cur.len
+        for i in range(count):
+            n = PyBytes_GET_SIZE(<object>items[i])
+            memcpy(q, PyBytes_AS_STRING(<object>items[i]), n)
+            q += n
+        self.cur.len += total
+        return True
+
     cdef int _direct_send_io(self, const char *p, Py_ssize_t n) except -1:
         """Stateless zero-copy send I/O: uses c_send when cur is empty or a
         2-iovec sendmsg(..., MSG_NOSIGNAL | MSG_DONTWAIT) when cur has buffered
@@ -1170,6 +1203,16 @@ cdef class Transport:
         gen = self.wgen
         if self.cur.p == NULL:
             self.core._take(&self.cur)
+        # What servers pass: a tuple or list of bytes. Nothing in it can run
+        # Python code, so none of the care below is needed.
+        if type(list_of_data) is tuple:
+            complete = self._append_bytes((<PyTupleObject *>list_of_data).ob_item, PyTuple_GET_SIZE(list_of_data))
+        elif type(list_of_data) is list:
+            with cython.critical_section(list_of_data):
+                complete = self._append_bytes((<PyListObject *>list_of_data).ob_item, PyList_GET_SIZE(list_of_data))
+        if complete:
+            self._after_write()
+            return
         mark_buffered = self.cur.len - self.cur.off
         # try/finally with a flag, not try/except: Cython's except saves and
         # restores the exception state on every call, which showed up as
@@ -1323,13 +1366,65 @@ cdef class Transport:
             self._flush()
         self._drained()
 
+    cdef bint _recv_into_protocol(self) except -1:
+        """epoll: recv() into the protocol's own buffer. False when that
+        buffer is too small to be worth a system call each."""
+        cdef Py_buffer view
+        cdef Py_ssize_t size
+        cdef ssize_t n
+        cdef int err, i
+        cdef object buf, proto_before
+        for i in range(DIRECT_READS_MAX):
+            proto_before = self.protocol
+            try:
+                buf = self.p_get_buffer(-1)
+                PyObject_GetBuffer(buf, &view, PyBUF_WRITABLE)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                self._fatal_error(exc, "Fatal error: protocol.get_buffer() call failed.")
+                return True
+            size = view.len
+            if size == 0:
+                PyBuffer_Release(&view)
+                self._fatal_error(
+                    RuntimeError("get_buffer() returned an empty buffer"),
+                    "Fatal error: protocol.get_buffer() call failed.",
+                )
+                return True
+            if self.closing or self.closed or not self.reading or self.protocol is not proto_before:
+                PyBuffer_Release(&view)
+                return True
+            if size < DIRECT_READ_MIN:
+                PyBuffer_Release(&view)
+                return i > 0  # after a direct read: the rest next turn
+            n = c_recv(self.fd, view.buf, size, MSG_DONTWAIT)
+            err = errno
+            PyBuffer_Release(&view)
+            if n == 0:
+                self._on_eof()
+                return True
+            if n < 0:
+                if err != EAGAIN and err != EINTR:
+                    self._fatal_error(os_error(err), "Fatal read error on socket transport")
+                return True
+            try:
+                self.p_buffer_updated(n)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                self._fatal_error(exc, "Fatal error: protocol.buffer_updated() call failed.")
+                return True
+            if (n < size or self.closing or self.closed or not self.reading
+                    or not self.buffered or self.protocol is not proto_before):
+                return True
+        return True
+
     cdef _on_epoll(self, uint32_t events):
         cdef Core core = self.core
         cdef ssize_t n
         cdef int err
         cdef unsigned int errlen
-        cdef Py_buffer view
-        cdef object buf, proto_before
         if self.closed:
             return
         if (events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) and self.pollout:
@@ -1374,46 +1469,15 @@ cdef class Transport:
                         self.pollout = False
                         self._wake_wwaiter()
                 return
-            # Direct c_recv into BufferedProtocol.get_buffer() (zero extra copy).
+            # A BufferedProtocol with a buffer of a useful size: read straight
+            # into it, and again as long as it comes back full (another turn
+            # of the loop per buffer costs more than the read), but not so
+            # often that one busy connection holds up the others.
             if self.buffered and self.tls_proto is None:
-                proto_before = self.protocol
-                try:
-                    buf = self.p_get_buffer(-1)
-                    PyObject_GetBuffer(buf, &view, PyBUF_WRITABLE)
-                except (SystemExit, KeyboardInterrupt):
-                    raise
-                except BaseException as exc:
-                    self._fatal_error(exc, "Fatal error: protocol.get_buffer() call failed.")
+                if self._recv_into_protocol():
                     return
-                if view.len == 0:
-                    PyBuffer_Release(&view)
-                    self._fatal_error(
-                        RuntimeError("get_buffer() returned an empty buffer"),
-                        "Fatal error: protocol.get_buffer() call failed.",
-                    )
-                    return
-                if self.closing or self.closed or not self.reading or self.protocol is not proto_before:
-                    PyBuffer_Release(&view)
-                    return
-                if view.len >= 16384:
-                    n = c_recv(self.fd, view.buf, view.len, MSG_DONTWAIT)
-                    err = errno
-                    PyBuffer_Release(&view)
-                    if n > 0:
-                        try:
-                            self.p_buffer_updated(n)
-                        except (SystemExit, KeyboardInterrupt):
-                            raise
-                        except BaseException as exc:
-                            self._fatal_error(exc, "Fatal error: protocol.buffer_updated() call failed.")
-                    elif n == 0:
-                        self._on_eof()
-                    elif err != EAGAIN and err != EINTR:
-                        self._fatal_error(os_error(err), "Fatal read error on socket transport")
-                    return
-                # Small protocol buffer (< 16 KiB): release and read up to
-                # SCRATCH_SIZE in one recv syscall to avoid 16x syscall churn.
-                PyBuffer_Release(&view)
+                # Small protocol buffer (< 16 KiB): read up to SCRATCH_SIZE in
+                # one recv and hand it over in pieces.
             # MSG_DONTWAIT: never block the loop, even if someone made the
             # socket blocking behind the transport's back.
             n = c_recv(self.fd, core.scratch, SCRATCH_SIZE, MSG_DONTWAIT)
@@ -2102,7 +2166,7 @@ cdef class Core:
     cdef readonly bint uring
     cdef int ready             # backend chosen and set up (read atomically by other threads)
     cdef bint closed
-    cdef uint64_t owner        # ll_thread_token() that owns the loop now (0: none); see owned()
+    cdef uint64_t owner        # ll_thread_id() that owns the loop now (0: none); see owned()
     cdef int epfd              # add_reader/add_writer fds, wake fd; epoll backend: everything
     cdef int wakefd
     cdef uint64_t wake_tag     # ev.data.u64 for wakefd (gen == 0)
@@ -2282,7 +2346,7 @@ cdef class Core:
         """For close() and abort() from a thread that does not own the loop:
         run `func()` holding the loop if nobody runs it, else let the loop's
         thread run it soon."""
-        cdef uint64_t me = ll_thread_token()
+        cdef uint64_t me = ll_thread_id()
         if owned(self):
             return func()
         if ll_cas_u64(&self.owner, 0, me):
@@ -2299,7 +2363,7 @@ cdef class Core:
         """Run `func(*args)` holding the loop, for a thread that does not own
         it: allowed only while no other thread does (the loop is not running,
         and no other call is in progress)."""
-        cdef uint64_t me = ll_thread_token()
+        cdef uint64_t me = ll_thread_id()
         if not ll_cas_u64(&self.owner, 0, me):
             raise RuntimeError(WRONG_THREAD)
         try:
@@ -3416,7 +3480,7 @@ cdef class TimerHandle(Handle):
         # On the loop's own thread, delete directly from the intrusive 4-ary
         # heap in O(log4 N) (reading heap_pos AFTER _cancel_c in case dropping
         # cb/args triggered a re-entrant __del__ that mutated the heap).
-        if ll_load_u64_relaxed(&loop.thread_id) == ll_thread_token():
+        if ll_load_u64_relaxed(&loop.thread_id) == ll_thread_id():
             pos = self.heap_pos
             if pos > 0:
                 timers_remove(loop.timers, pos - 1)
@@ -3583,7 +3647,7 @@ cdef class LoopCore:
     cdef unsigned long cancelled_elsewhere  # atomic: timers cancelled on other threads
     cdef int _closed                 # atomic, written under `lock`
     cdef int _stopping               # atomic
-    cdef uint64_t thread_id          # ll_thread_token() running the loop, else 0; atomic, written under `lock`
+    cdef uint64_t thread_id          # ll_thread_id() running the loop, else 0; atomic, written under `lock`
     cdef cython.pymutex lock         # guards inbox and the writes of thread_id and _closed
     cdef list inbox                  # handles posted by other threads
     cdef list inbox_spare            # the other list of the pair (empty between drains)
@@ -3686,7 +3750,7 @@ cdef class LoopCore:
                 "Executing %s took %.3f seconds", _format_handle(h), dt)
 
     cdef inline bint _on_loop_thread(self) noexcept:
-        return ll_load_u64_relaxed(&self.thread_id) == ll_thread_token()
+        return ll_load_u64_relaxed(&self.thread_id) == ll_thread_id()
 
     cdef _post(self, Handle h):
         """Queue a handle from a thread that is not running the loop (or
@@ -3896,7 +3960,7 @@ cdef class LoopCore:
     def _run_turns(self):
         """Run until stop(). The caller has set the running loop."""
         cdef Core core = self._core
-        cdef uint64_t me = ll_thread_token()
+        cdef uint64_t me = ll_thread_id()
         if getpid() != core.pid:
             # A forked child shares the parent's ring and epoll set: their
             # completions and events would go to whichever process asks first.
@@ -3967,7 +4031,7 @@ cdef class LoopCore:
 
     def _close_core(self):
         cdef Core core = self._core
-        cdef uint64_t me = ll_thread_token()
+        cdef uint64_t me = ll_thread_id()
         cdef bint claimed = False
         cdef TimerHandle th
         if core is None:

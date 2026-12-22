@@ -73,6 +73,26 @@ static inline unsigned long ll_swap_ulong(unsigned long *p, unsigned long v) {
     return __atomic_exchange_n(p, v, __ATOMIC_ACQ_REL);
 }
 
+/* The calling thread, as a number no other *running* thread has: the thread
+ * pointer, one instruction (CPython's _Py_ThreadId does the same). It is
+ * reused after the thread exits, so it fits the owner and running-thread
+ * fields, which a thread clears before it can exit. On every transport call,
+ * so not ll_thread_token(): a thread-local of a shared library is a function
+ * call away. */
+static inline uint64_t ll_thread_id(void) {
+#if defined(__x86_64__) && defined(__LP64__)
+    uint64_t id;
+    __asm__("movq %%fs:0, %0" : "=r"(id));
+    return id;
+#elif defined(__aarch64__)
+    uint64_t id;
+    __asm__("mrs %0, tpidr_el0" : "=r"(id));
+    return id;
+#else
+    return (uint64_t)PyThread_get_thread_ident();
+#endif
+}
+
 /* A 64-bit number for the calling thread that no other thread of the process
  * ever gets: pthread_self() values are reused as soon as a thread exits, and
  * kernel thread ids once the pid space wraps around. */

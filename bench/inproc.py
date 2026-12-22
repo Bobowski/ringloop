@@ -201,6 +201,84 @@ async def transport_pingpong(loop, n=50_000, clients=16):
     return n
 
 
+async def _bulk(loop, n, size, upload, read_size=65536):
+    # `n` messages of `size` bytes over one connection, one after the other:
+    # download = one large write() on the server; upload = the server reads
+    # them into a BufferedProtocol's own buffer. The far end is a plain
+    # blocking socket on a thread; its CPU time counts too, alike for all.
+    import threading
+
+    a, b = _tcp_pair()
+    b.setblocking(True)
+    done = loop.create_future()
+    payload = b"x" * size
+
+    class Server(asyncio.BufferedProtocol):
+        def __init__(self):
+            self.buf = memoryview(bytearray(read_size))
+            self.got = 0
+            self.can_write = asyncio.Event()
+            self.can_write.set()
+
+        def get_buffer(self, sizehint):
+            return self.buf
+
+        def buffer_updated(self, nbytes):
+            self.got += nbytes
+            if self.got >= n * size and not done.done():
+                done.set_result(None)
+
+        def pause_writing(self):
+            self.can_write.clear()
+
+        def resume_writing(self):
+            self.can_write.set()
+
+    def far_end():
+        if upload:
+            for _ in range(n):
+                b.sendall(payload)
+        else:
+            into, left = bytearray(1 << 20), n * size
+            while left > 0:
+                left -= b.recv_into(into)
+            loop.call_soon_threadsafe(done.set_result, None)
+
+    transport, protocol = await loop.create_connection(Server, sock=a)
+    thread = threading.Thread(target=far_end)
+    thread.start()
+    if not upload:
+        for _ in range(n):
+            transport.write(payload)
+            await protocol.can_write.wait()
+    await done
+    thread.join()
+    transport.abort()
+    b.close()
+    await asyncio.sleep(0)
+    return n
+
+
+def _tcp_pair():
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        a = socket.create_connection(listener.getsockname())
+        b, _ = listener.accept()
+    a.setblocking(False)
+    return a, b
+
+
+async def write_32k(loop):
+    return await _bulk(loop, 10_000, 32 * 1024, upload=False)
+
+
+async def write_1m(loop):
+    return await _bulk(loop, 600, 1024 * 1024, upload=False)
+
+
+async def read_1m(loop):
+    return await _bulk(loop, 600, 1024 * 1024, upload=True)
+
+
 async def connect_close(loop, n=3_000):
     server = await loop.create_server(asyncio.Protocol, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -252,7 +330,8 @@ async def tls_echo(loop, n=20_000):
 
 
 CASES = [call_soon_batch, call_soon_chain, sleep0, tasks, timer_churn, timer_fire,
-         threadsafe, sock_pingpong, transport_pingpong, stream_echo, tls_echo, connect_close]
+         threadsafe, sock_pingpong, transport_pingpong, stream_echo, tls_echo, connect_close,
+         write_32k, write_1m, read_1m]
 
 
 async def main():

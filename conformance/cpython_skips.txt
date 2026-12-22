@@ -34,6 +34,16 @@ test_ssl.TestSSL.test_flush_before_shutdown: drives the private transport._ssl_p
 test_ssl.TestSSL.test_remote_shutdown_receives_trailing_data: calls the private transport._test__append_write_backlog()
 test_ssl.TestSSL.test_remote_shutdown_receives_trailing_data_on_slow_socket: calls the private transport._test__append_write_backlog()
 
+# -- a close_notify where asyncio sends none -------------------------------------
+# The peer ends its TCP side without a close_notify and the client closes.
+# asyncio then closes without a word; ringloop sends its close_notify first, as
+# RFC 8446 (6.1) asks, so a peer that still reads TLS knows the answer is whole
+# (tests/test_audit_regressions.py, test_guard_tls_answer_to_a_half_closed_client...).
+# The test's server reads the raw socket after SSLSocket.shutdown() and asserts
+# that nothing arrives. It fails only when that assertion runs before the client
+# is done, so now and then.
+test_ssl.TestSSL.test_shutdown_timeout_handler_not_set: asserts that no close_notify is sent
+
 # -- one CPython version, not all -----------------------------------------------
 [3.12] test_server.TestServer2.test_wait_closed_basic: calls the private Server._attach() without a transport
 [3.12] test_server.TestServer2.test_wait_closed_race: calls the private Server._attach() without a transport

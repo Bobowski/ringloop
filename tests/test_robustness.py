@@ -22,15 +22,23 @@ from .test_loop import HOST, Recorder, backend, run, serve, tls  # noqa: F401  (
 def test_ctrl_c_interrupts_an_idle_loop(backend, mode):
     # Nothing is scheduled, so the loop sleeps in the kernel: SIGINT has to
     # get it out and raise KeyboardInterrupt, as it does under asyncio.
+    # The clock starts when the loop runs: a slow start must not put the
+    # signal before the "try".
     script = textwrap.dedent(f"""
-        import asyncio, os, signal, threading, time, ringloop
-        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
-        threading.Timer(10, os._exit, (3,)).start()
+        import asyncio, os, signal, threading, ringloop
+        def arm():
+            threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+            threading.Timer(10, os._exit, (3,)).start()
+        async def idle():
+            arm()
+            await asyncio.sleep(60)
         try:
             if {mode!r} == "runner":
-                ringloop.run(asyncio.sleep(60), backend={backend!r})
+                ringloop.run(idle(), backend={backend!r})
             else:
-                ringloop.new_event_loop(backend={backend!r}).run_forever()
+                loop = ringloop.new_event_loop(backend={backend!r})
+                loop.call_soon(arm)
+                loop.run_forever()
         except KeyboardInterrupt:
             os._exit(0)
         os._exit(2)
@@ -486,7 +494,14 @@ def test_sendfile_cancelled_while_paused_leaves_protocol_in_sync(backend, tmp_pa
             # The copy through write() (what TLS transports get): a plain
             # transport would use sendfile(2) and buffer nothing.
             task = loop.create_task(loop._sendfile_fallback(transport, f, 0, None))
-            await asyncio.sleep(0.3)  # buffers full: the copy waits for the transport
+            # Buffers full: the copy waits for the transport, and what is
+            # buffered stops changing.
+            size, since = -1, time.monotonic()
+            while time.monotonic() - since < 0.5:
+                await asyncio.sleep(0.02)
+                now = transport.get_write_buffer_size()
+                if now != size or now <= transport.get_write_buffer_limits()[1]:
+                    size, since = now, time.monotonic()
             assert not task.done()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
