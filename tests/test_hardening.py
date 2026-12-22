@@ -73,8 +73,9 @@ def test_workers_that_share_a_listening_socket_share_the_connections(backend):
     """, backend)
     shares = eval(out)
     # With the defect (a multishot accept) one worker served all 90. Without
-    # it the split is 30 each, give or take one, also with the CPUs busy.
-    assert len(shares) == 3 and sum(shares) == 90 and min(shares) >= 15, shares
+    # it the split is about 30 each; with four times more busy processes than
+    # CPUs the scheduler made it 6, 31 and 53.
+    assert len(shares) == 3 and sum(shares) == 90 and max(shares) <= 75, shares
 
 
 # -- fork ----------------------------------------------------------------------------
