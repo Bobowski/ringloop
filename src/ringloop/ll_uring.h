@@ -345,9 +345,12 @@ static inline struct ll_sqe *ll_prep_send(ll_ring *r, int fd, const char *p, siz
  * place at the head of the listening socket's queue of waiters, so of several
  * processes (or threads) that accept on one socket the first would get every
  * connection. A request that is queued again goes to the back of that queue. */
-static inline struct ll_sqe *ll_prep_accept(ll_ring *r, int fd, int flags, uint64_t ud) {
+static inline struct ll_sqe *ll_prep_accept(ll_ring *r, int fd, void *addr, void *addrlen,
+                                            int flags, uint64_t ud) {
     struct ll_sqe *s = ll_get_sqe(r);
     s->opcode = LL_OP_ACCEPT; s->fd = fd; s->op_flags = (unsigned)flags; s->user_data = ud;
+    /* The kernel fills these in when the accept completes: they stay valid until then. */
+    s->addr = (uint64_t)(uintptr_t)addr; s->off = (uint64_t)(uintptr_t)addrlen;
     return s;
 }
 static inline struct ll_sqe *ll_prep_cancel(ll_ring *r, uint64_t target_ud, uint64_t ud) {

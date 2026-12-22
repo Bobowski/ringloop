@@ -733,6 +733,20 @@ def test_resume_writing_after_a_write_that_empties_the_buffer(backend):
             if transport.get_write_buffer_size() == 0:
                 break
             transport.write(b"x")
+        # Under io_uring the writes above emptied the buffer. Under epoll the
+        # transport waits for EPOLLOUT after a send that did not fit, as
+        # asyncio and uvloop do, and the rest leaves in later turns.
+        if backend == "uring":
+            assert transport.get_write_buffer_size() == 0
+        for _ in range(1000):
+            await asyncio.sleep(0)
+            try:
+                while peer.recv(1 << 20):
+                    pass
+            except BlockingIOError:
+                pass
+            if transport.get_write_buffer_size() == 0:
+                break
         assert transport.get_write_buffer_size() == 0
         await asyncio.sleep(0.05)
         assert proto.events.count("resume") == 1

@@ -1210,7 +1210,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             # Remove a stale socket file left by an earlier run.
             if path and path[0] not in (0, "\x00"):
                 try:
-                    if stat.S_ISSOCK(os.lstat(path).st_mode):
+                    if stat.S_ISSOCK(os.stat(path).st_mode):
                         os.remove(path)
                 except FileNotFoundError:
                     pass

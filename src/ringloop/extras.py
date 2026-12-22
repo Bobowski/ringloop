@@ -678,7 +678,9 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
             if addr not in (None, self._address):
                 raise ValueError(f"Invalid address: must be None or {self._address}")
             addr = self._address
-        if self._conn_lost or self._closing or self._sock is None:
+        # As asyncio: between close() and connection_lost() a datagram still
+        # goes out (and may still report an error).
+        if self._sock is None or (self._conn_lost and self._address):
             self._conn_lost += 1
             return
         if not self._buffer:
@@ -996,7 +998,7 @@ class ExtrasMixin:
                 if local_addr and local_addr[0] not in (0, "\x00"):
                     # Remove a stale socket file left by an earlier run.
                     try:
-                        if stat.S_ISSOCK(os.lstat(local_addr).st_mode):
+                        if stat.S_ISSOCK(os.stat(local_addr).st_mode):
                             os.remove(local_addr)
                     except FileNotFoundError:
                         pass

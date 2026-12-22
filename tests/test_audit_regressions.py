@@ -1,8 +1,10 @@
-"""Verifiable reproducer tests for proven bugs and optimizations in ringloop.
+"""Regression tests for the epoll, TLS and shutdown audit of December 2026.
 
-Every bug-fix test below is designed to FAIL on HEAD (e495db9) and PASS on this
-branch. New-feature sanity checks (intrusive 4-ary heap order, direct sendmsg)
-are labeled explicitly.
+"FAILS on 1.1.0" is checked, not assumed: this file was run on that release
+(e495db9) and on this branch. Tests that passed on both are in their own
+section and say what they guard. `results/2026-12-22-audit/` holds the same
+claims run on asyncio and uvloop, which decide whether the old behaviour was
+wrong or only different.
 """
 
 import array
@@ -51,7 +53,7 @@ def _rss_kib():
     raise RuntimeError("VmRSS not found")
 
 
-# -- Proven bug witnesses (FAIL on HEAD e495db9, PASS on branch) -------------
+# -- FAILS on 1.1.0 (e495db9), passes here -----------------------------------
 
 
 def test_c1_outbuf_bounded_growth_under_epoll():
@@ -83,44 +85,6 @@ def test_c1_outbuf_bounded_growth_under_epoll():
 
             rss_delta_mib = (_rss_kib() - rss_before) / 1024.0
             assert rss_delta_mib < 16.0, f"OutBuf grew unbounded: +{rss_delta_mib:.1f} MiB RSS"
-        finally:
-            transport.abort()
-            peer.close()
-            await asyncio.wait_for(proto.lost, 2)
-
-    run(main(), "epoll")
-
-
-def test_c1_writelines_rollback_after_outbuf_compaction():
-    async def main():
-        loop = asyncio.get_running_loop()
-        cli, peer = _tcp_pair_small_buf(4096)
-        transport, proto = await loop.create_connection(Recorder, sock=cli)
-        try:
-            transport.set_write_buffer_limits(high=512 * 1024, low=128 * 1024)
-            # Fill cur, partially drain so cur.off > 0 while cur remains non-empty.
-            transport.write(b"K" * (128 * 1024))
-            await asyncio.sleep(0.01)
-            initial_drained = await loop.sock_recv(peer, 65536)
-            await asyncio.sleep(0.01)
-            assert transport.get_write_buffer_size() > 0
-
-            # Trigger compaction inside writelines() then fail with TypeError.
-            def bad_gen():
-                yield b"X" * 65536
-                yield 12345
-
-            with pytest.raises(TypeError):
-                transport.writelines(bad_gen())
-
-            transport.write_eof()
-            got = bytearray(initial_drained)
-            while True:
-                chunk = await loop.sock_recv(peer, 65536)
-                if not chunk:
-                    break
-                got += chunk
-            assert bytes(got) == b"K" * (128 * 1024)
         finally:
             transport.abort()
             peer.close()
@@ -202,30 +166,6 @@ def test_c4_tls_handshake_timeout_with_full_sendbuf_aborts_immediately(backend, 
     run(main(), backend)
 
 
-def test_c5_epoll_paused_with_pollout_and_rst_does_not_deadlock():
-    async def main():
-        loop = asyncio.get_running_loop()
-        cli, peer = _tcp_pair_small_buf(4096)
-        transport, proto = await loop.create_connection(Recorder, sock=cli)
-        try:
-            transport.pause_reading()
-            transport.write(b"x" * (512 * 1024))
-            await asyncio.sleep(0.02)
-            assert transport.get_write_buffer_size() > 0
-
-            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            peer.close()
-
-            exc = await asyncio.wait_for(proto.lost, 1.0)
-            assert isinstance(exc, OSError)
-        finally:
-            if peer.fileno() >= 0:
-                peer.close()
-            transport.abort()
-
-    run(main(), "epoll")
-
-
 def test_c6_stale_epoll_event_ignored_on_reused_fd():
     async def main():
         loop = asyncio.get_running_loop()
@@ -295,7 +235,11 @@ def test_c7_remove_reader_on_closed_fd_does_not_raise_ebadf(backend):
     run(main(), backend)
 
 
-def test_c8_partial_send_calls_resume_writing_at_low_water(backend):
+def test_c8_partial_send_calls_resume_writing_at_low_water():
+    # epoll only. An io_uring send carries MSG_WAITALL: the kernel reports it
+    # when all of it has left, so there the buffer goes from "all" to nothing.
+    backend = "epoll"
+
     async def main():
         loop = asyncio.get_running_loop()
         cli, peer = _tcp_pair_small_buf(4096)
@@ -467,6 +411,9 @@ def test_c11d_ssl_backlog_triggers_pause_and_resume_writing(backend, tls):
         )
         try:
             t_cli.set_write_buffer_limits(high=1024, low=256)
+            # The TLS 1.3 client is done before the server has its last flight.
+            while srv_protos[0].transport is None:
+                await asyncio.sleep(0.005)
             block_writes[0] = True
             t_cli.write(b"B" * 4096)
             assert t_cli.get_write_buffer_size() >= 4096
@@ -616,18 +563,25 @@ def test_m2_direct_instantiation_internal_types_rejected():
 
 
 def test_m5_internal_loop_fds_rejected_by_add_reader_writer(backend):
-    before = set(os.listdir("/proc/self/fd"))
+    def descriptors():
+        # os.listdir() lists the descriptor it reads the directory with, whose
+        # number the loop then gets: keep only what is still open afterwards.
+        found = {}
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                found[name] = os.readlink(f"/proc/self/fd/{name}")
+            except OSError:
+                pass
+        return found
+
+    before = descriptors()
     loop = ringloop.new_event_loop(backend=backend)
     try:
         _ = loop.backend
-        after = set(os.listdir("/proc/self/fd"))
+        after = descriptors()
         wakefd = epfd = None
-        for name in after - before:
-            fd = int(name)
-            try:
-                target = os.readlink(f"/proc/self/fd/{fd}")
-            except OSError:
-                continue
+        for name in after.keys() - before.keys():
+            fd, target = int(name), after[name]
             if "eventfd" in target:
                 wakefd = fd
             elif "eventpoll" in target:
@@ -676,21 +630,6 @@ def test_m6_write_pipe_abort_after_close_keeps_reused_fd_reader(backend):
             os.close(r2)
             os.close(w2)
             r_file.close()
-
-    run(main(), backend)
-
-
-def test_m6_write_pipe_broken_pipe_delivers_connection_lost(backend):
-    async def main():
-        loop = asyncio.get_running_loop()
-        r_fd, w_fd = os.pipe()
-        w_file = os.fdopen(w_fd, "wb", 0)
-        wt, proto = await loop.connect_write_pipe(Recorder, w_file)
-        os.close(r_fd)
-        wt.write(b"boom")
-        exc = await asyncio.wait_for(proto.lost, 1.0)
-        assert isinstance(exc, BrokenPipeError)
-        assert wt.is_closing() is True
 
     run(main(), backend)
 
@@ -792,6 +731,189 @@ def test_invalid_backend_no_spurious_resource_warning():
             ringloop.new_event_loop(backend="bogus")
         gc.collect()
     assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+
+
+@pytest.mark.parametrize("secure", [False, True])
+def test_peername_survives_a_reset(backend, tls, secure):
+    # The kernel forgets the peer's address on a reset (ENOTCONN), and
+    # connection_lost() is where a server logs it. FAILS on 1.1.0 for TCP.
+    server_ctx, client_ctx = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        seen = loop.create_future()
+
+        class Proto(asyncio.Protocol):
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def connection_lost(self, exc):
+                seen.set_result(self.transport.get_extra_info("peername"))
+
+        server = await loop.create_server(Proto, HOST, 0, ssl=server_ctx if secure else None)
+        extra = {"ssl": client_ctx, "server_hostname": "localhost"} if secure else {}
+        client, _ = await loop.create_connection(
+            Recorder, HOST, server.sockets[0].getsockname()[1], **extra)
+        await asyncio.sleep(0.05)
+        address = client.get_extra_info("sockname")
+        client.get_extra_info("socket").setsockopt(
+            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.abort()
+        assert await asyncio.wait_for(seen, 5) == address
+        server.close()
+
+    run(main(), backend)
+
+
+@pytest.mark.parametrize("family", ["inet", "inet6", "unix"])
+def test_peername_is_what_getpeername_says(backend, family, tmp_path):
+    async def main():
+        loop = asyncio.get_running_loop()
+        if family == "unix":
+            server = await loop.create_unix_server(Recorder, str(tmp_path / "s"))
+            client, _ = await loop.create_unix_connection(Recorder, str(tmp_path / "s"))
+        else:
+            host = HOST if family == "inet" else "::1"
+            try:
+                server = await loop.create_server(Recorder, host, 0)
+            except OSError:
+                pytest.skip("no IPv6 here")
+            client, _ = await loop.create_connection(
+                Recorder, host, server.sockets[0].getsockname()[1])
+        await asyncio.sleep(0.02)
+        for transport in (client, *server._clients):
+            sock = transport.get_extra_info("socket")
+            assert transport.get_extra_info("peername") == sock.getpeername()
+        client.close()
+        server.close()
+
+    run(main(), backend)
+
+
+def test_listener_with_a_dead_socket_does_not_spin(backend):
+    # A listening socket shut down behind the loop's back: accept() then
+    # fails with EINVAL for good. 1.1.0 logged that error in a busy loop.
+    async def main():
+        loop = asyncio.get_running_loop()
+        errors = []
+        loop.set_exception_handler(lambda loop, context: errors.append(context))
+        sock = socket.create_server((HOST, 0))
+        server = await loop.create_server(Recorder, sock=sock)
+        sock.shutdown(socket.SHUT_RDWR)
+        await asyncio.sleep(0.1)
+        assert len(errors) == 1
+        server.close()
+
+    run(main(), backend)
+
+
+# -- Guards: these pass on 1.1.0 too -----------------------------------------
+# c1_writelines_rollback guards the buffer compaction this branch added. For
+# c5 no input was found that hangs 1.1.0 (TCP and Unix, reset and close: the
+# kernel always reports EPOLLOUT with the error); it keeps the path covered.
+
+def test_c1_writelines_rollback_after_outbuf_compaction():
+    async def main():
+        loop = asyncio.get_running_loop()
+        cli, peer = _tcp_pair_small_buf(4096)
+        transport, proto = await loop.create_connection(Recorder, sock=cli)
+        try:
+            transport.set_write_buffer_limits(high=512 * 1024, low=128 * 1024)
+            # Fill cur, partially drain so cur.off > 0 while cur remains non-empty.
+            transport.write(b"K" * (128 * 1024))
+            await asyncio.sleep(0.01)
+            initial_drained = await loop.sock_recv(peer, 65536)
+            await asyncio.sleep(0.01)
+            assert transport.get_write_buffer_size() > 0
+
+            # Trigger compaction inside writelines() then fail with TypeError.
+            def bad_gen():
+                yield b"X" * 65536
+                yield 12345
+
+            with pytest.raises(TypeError):
+                transport.writelines(bad_gen())
+
+            transport.write_eof()
+            got = bytearray(initial_drained)
+            while True:
+                chunk = await loop.sock_recv(peer, 65536)
+                if not chunk:
+                    break
+                got += chunk
+            assert bytes(got) == b"K" * (128 * 1024)
+        finally:
+            transport.abort()
+            peer.close()
+            await asyncio.wait_for(proto.lost, 2)
+
+    run(main(), "epoll")
+
+
+def test_c5_epoll_paused_with_pollout_and_rst_does_not_deadlock():
+    async def main():
+        loop = asyncio.get_running_loop()
+        cli, peer = _tcp_pair_small_buf(4096)
+        transport, proto = await loop.create_connection(Recorder, sock=cli)
+        try:
+            transport.pause_reading()
+            transport.write(b"x" * (512 * 1024))
+            await asyncio.sleep(0.02)
+            assert transport.get_write_buffer_size() > 0
+
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            peer.close()
+
+            exc = await asyncio.wait_for(proto.lost, 1.0)
+            assert isinstance(exc, OSError)
+        finally:
+            if peer.fileno() >= 0:
+                peer.close()
+            transport.abort()
+
+    run(main(), "epoll")
+
+
+def test_m6_write_pipe_broken_pipe_delivers_connection_lost(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        r_fd, w_fd = os.pipe()
+        w_file = os.fdopen(w_fd, "wb", 0)
+        wt, proto = await loop.connect_write_pipe(Recorder, w_file)
+        os.close(r_fd)
+        wt.write(b"boom")
+        exc = await asyncio.wait_for(proto.lost, 1.0)
+        assert isinstance(exc, BrokenPipeError)
+        assert wt.is_closing() is True
+
+    run(main(), backend)
+
+
+def test_replaced_task_class_is_used(backend, monkeypatch):
+    # nest_asyncio and CPython's tests replace asyncio.Task at run time.
+    class MyTask(asyncio.Task):
+        pass
+
+    async def main():
+        monkeypatch.setattr(asyncio, "Task", MyTask)
+        task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+        assert type(task) is MyTask
+        await task
+
+    run(main(), backend)
+
+
+def test_unix_server_replaces_a_symlink_to_a_stale_socket(backend, tmp_path):
+    # As asyncio and uvloop.
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind(str(tmp_path / "real"))
+    os.symlink(tmp_path / "real", tmp_path / "link")
+
+    async def main():
+        server = await asyncio.get_running_loop().create_unix_server(Recorder, str(tmp_path / "link"))
+        server.close()
+
+    run(main(), backend)
 
 
 # -- New-feature correctness checks (4-ary timer heap, direct sendmsg) -------

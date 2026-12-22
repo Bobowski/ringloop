@@ -98,6 +98,27 @@ cdef extern from "<time.h>" nogil:
     int clock_gettime(int clk, timespec *ts)
     enum: CLOCK_MONOTONIC
 
+cdef extern from "<netinet/in.h>" nogil:
+    struct in_addr:
+        pass
+    struct in6_addr:
+        pass
+    struct sockaddr_in:
+        unsigned short sin_port
+        in_addr sin_addr
+    struct sockaddr_in6:
+        unsigned short sin6_port
+        uint32_t sin6_flowinfo
+        in6_addr sin6_addr
+        uint32_t sin6_scope_id
+    enum:
+        INET6_ADDRSTRLEN
+    unsigned short ntohs(unsigned short v)
+    uint32_t ntohl(uint32_t v)
+
+cdef extern from "<arpa/inet.h>" nogil:
+    const char *inet_ntop(int af, const void *src, char *dst, unsigned int size)
+
 cdef extern from "<sys/uio.h>" nogil:
     struct iovec:
         void *iov_base
@@ -116,6 +137,16 @@ cdef extern from "<sys/socket.h>" nogil:
     ssize_t c_sendmsg "sendmsg"(int fd, const msghdr *msg, int flags)
     ssize_t c_recv "recv"(int fd, void *buf, size_t n, int flags)
     int c_accept4 "accept4"(int fd, void *addr, void *addrlen, int flags)
+    int c_getpeername "getpeername"(int fd, void *addr, void *addrlen)
+    ctypedef unsigned int socklen_t
+    struct sockaddr:
+        unsigned short sa_family
+    struct sockaddr_storage:
+        unsigned short ss_family
+    enum:
+        AF_INET
+        AF_INET6
+        AF_UNIX
     int c_shutdown "shutdown"(int fd, int how)
     int c_setsockopt "setsockopt"(int fd, int level, int name, const void *val, unsigned int len)
     int c_getsockopt "getsockopt"(int fd, int level, int name, void *val, unsigned int *len)
@@ -228,7 +259,7 @@ cdef extern from "ll_uring.h" nogil:
     char *ll_buf_ptr(ll_ring *r, unsigned bid)
     void *ll_prep_recv_multishot(ll_ring *r, int fd, uint64_t ud)
     void *ll_prep_send(ll_ring *r, int fd, const char *p, size_t n, uint64_t ud)
-    void *ll_prep_accept(ll_ring *r, int fd, int flags, uint64_t ud)
+    void *ll_prep_accept(ll_ring *r, int fd, void *addr, void *addrlen, int flags, uint64_t ud)
     void *ll_prep_cancel(ll_ring *r, uint64_t target, uint64_t ud)
     void *ll_prep_cancel_fd(ll_ring *r, int fd, uint64_t ud)
     void *ll_prep_cancel_everything(ll_ring *r, uint64_t ud)
@@ -282,8 +313,6 @@ DEF MAX_COMPLETIONS = 4096
 DEF MAX_WAIT = 1e6           # seconds; a longer wait is cut into pieces
 
 cdef object BufferedProtocol = asyncio.BufferedProtocol
-cdef object _Future = asyncio.Future
-cdef object _Task = asyncio.Task
 cdef bint _PY314 = sys.version_info >= (3, 14)
 cdef object copy_context = contextvars.copy_context
 cdef object _MISSING = object()
@@ -433,6 +462,8 @@ cdef class Transport:
     cdef int family             # of an accepted socket (from its listener); -1: ask the kernel
     cdef int socktype
     cdef int proto
+    cdef unsigned char peer_len # bytes used in `peer` (0: ask the socket)
+    cdef sockaddr_in6 peer      # the other side's address (any family that fits), as accept() or getpeername() gave it
     cdef int closing            # atomic relaxed for cross-thread is_closing()
     cdef int closed             # connection_lost() has run; the socket closes once no request refers to it
     cdef bint lost_scheduled
@@ -501,6 +532,31 @@ cdef class Transport:
         self.epoll_gen = core._fd_set(fd, self, FD_KIND_TRANSPORT)
         if server is not None:
             server._attach(self)
+
+    cdef inline void _set_peer(self, const void *addr, unsigned int n) noexcept:
+        """Keep the peer's address: after a reset the kernel no longer has it
+        (ENOTCONN), and connection_lost() is where servers log it."""
+        cdef int family
+        if n < sizeof(unsigned short) or n > sizeof(self.peer):
+            return  # a named Unix peer: asked for when wanted
+        family = (<const sockaddr *>addr).sa_family
+        if family == AF_INET or family == AF_INET6 or (family == AF_UNIX and n == sizeof(unsigned short)):
+            memcpy(&self.peer, addr, n)
+            self.peer_len = <unsigned char>n
+
+    cdef object _peername(self):
+        """`peer` as socket.getpeername() writes it."""
+        cdef char text[INET6_ADDRSTRLEN]
+        cdef const sockaddr_in *a4 = <const sockaddr_in *><void *>&self.peer
+        cdef const sockaddr_in6 *a6 = &self.peer
+        cdef int family = (<const sockaddr *><void *>&self.peer).sa_family
+        if family == AF_INET:
+            inet_ntop(AF_INET, &a4.sin_addr, text, INET6_ADDRSTRLEN)
+            return (text.decode('ascii'), ntohs(a4.sin_port))
+        if family == AF_INET6:
+            inet_ntop(AF_INET6, &a6.sin6_addr, text, INET6_ADDRSTRLEN)
+            return (text.decode('ascii'), ntohs(a6.sin6_port), ntohl(a6.sin6_flowinfo), a6.sin6_scope_id)
+        return ''  # an unnamed Unix socket
 
     cdef _set_protocol(self, object protocol):
         cdef object old, get_buf = None, buf_upd = None, data_recv = None
@@ -925,7 +981,7 @@ cdef class Transport:
     def _paused(self):
         """True between pause_reading() and resume_reading() (the name
         asyncio's transports use)."""
-        return (not self.reading) if self.started else self.pause_early
+        return bool((not self.reading) if self.started else self.pause_early)
 
     @property
     def _protocol_paused(self):
@@ -1755,6 +1811,8 @@ cdef class Transport:
             if sock is None:
                 return default
             value = TransportSocket(sock)
+        elif name == "peername" and self.peer_len:
+            value = self._peername()
         elif name == "peername" or name == "sockname":
             sock = self._socket_obj()
             if sock is None:
@@ -1830,6 +1888,8 @@ cdef class Listener:
     cdef bint paused            # backing off after running out of descriptors
     cdef bint closed
     cdef bint fd_held           # closed, but the descriptor is ours to close later
+    cdef sockaddr_storage peer  # filled in by the accept in progress (one at a time)
+    cdef socklen_t peer_len
 
     def __init__(self, *args, **kwargs):
         raise TypeError("ringloop listeners are created by the event loop")
@@ -1841,7 +1901,8 @@ cdef class Listener:
             return
         self.armed = True
         if core.uring:
-            ll_prep_accept(&core.ring, self.fd, SOCK_NONBLOCK | SOCK_CLOEXEC,
+            self.peer_len = sizeof(self.peer)
+            ll_prep_accept(&core.ring, self.fd, &self.peer, &self.peer_len, SOCK_NONBLOCK | SOCK_CLOEXEC,
                            ud_of(self, OP_ACCEPT))
         else:
             ev.events = EPOLLIN
@@ -1918,7 +1979,8 @@ cdef class Listener:
         else:
             limit = self.backlog
         for i in range(limit):
-            fd = c_accept4(self.fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC)
+            self.peer_len = sizeof(self.peer)
+            fd = c_accept4(self.fd, <sockaddr *>&self.peer, &self.peer_len, SOCK_NONBLOCK | SOCK_CLOEXEC)
             if fd < 0:
                 err = errno
                 if err == ECONNABORTED or err == EINTR:
@@ -2722,6 +2784,8 @@ cdef class Core:
         cdef Transport t
         cdef int fd
         cdef int one = 1
+        cdef sockaddr_storage peer
+        cdef socklen_t peer_len = sizeof(peer)
         if not owned(self):
             return self._claimed_call(Core.make_transport, (self, sock, protocol, waiter, extra, server))
         if self.closed:
@@ -2733,6 +2797,8 @@ cdef class Core:
         if sock.family in (_socket.AF_INET, _socket.AF_INET6) and sock.type == _socket.SOCK_STREAM:
             c_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))  # as asyncio
         t = Transport.__new__(Transport)
+        if c_getpeername(fd, <sockaddr *>&peer, &peer_len) == 0:
+            t._set_peer(&peer, peer_len)
         ctx = copy_context()
         t._init(self, fd, sock, protocol, dict(extra) if extra else None, server, ctx)
         loop = self.loop
@@ -2820,6 +2886,7 @@ cdef class Core:
                 t.family = l.family
                 t.socktype = l.socktype
                 t.proto = l.proto
+                t._set_peer(&l.peer, l.peer_len)
                 t._init(self, fd, None, protocol, None, l.server, ctx)
                 owned_fd = True
                 t._connection_made_now()
@@ -3549,18 +3616,20 @@ cdef class LoopCore:
             raise RuntimeError("Event loop is closed")
 
     def create_future(self):
-        return _Future(loop=self)
+        return asyncio.Future(loop=self)
 
     def create_task(self, coro, **kwargs):
+        # asyncio.Task is looked up on every call: programs and test suites
+        # replace the class (nest_asyncio, CPython's pure-Python task tests).
         cdef object factory = self._task_factory
         cdef object task
         if ll_load_int(&self._closed):
             raise RuntimeError("Event loop is closed")
         if factory is None:
             if not kwargs:
-                task = _Task(coro, loop=self)
+                task = asyncio.Task(coro, loop=self)
             else:
-                task = _Task(coro, loop=self, **kwargs)
+                task = asyncio.Task(coro, loop=self, **kwargs)
         elif _PY314:
             task = factory(self, coro, **kwargs)
         else:
