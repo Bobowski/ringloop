@@ -6,6 +6,26 @@ The versions follow semantic versioning. The public interface is what
 `python -m ringloop` and `ringloop.pytest_plugin`. Everything else,
 `ringloop._core` included, can change in any release.
 
+## 1.1.1
+
+Security:
+
+- A connection's input could pile up in the server's memory without limit, so
+  a remote client that sends faster than the application reads could exhaust
+  it. All versions before this one are affected. It takes an application that
+  pauses reading, as flow control does, in one of two forms:
+  - io_uring: a protocol that pauses in `data_received()` and resumes a turn
+    later, as uvicorn does with a request body. One plain upload to uvicorn
+    grew the process by several hundred MiB in four seconds.
+  - TLS, on both backends: an `asyncio.BufferedProtocol` that pauses after a
+    buffer and resumes later. Protocols with `data_received()` and streams
+    are not affected.
+
+Fixed:
+
+- TLS: an end of input no longer overtakes input that such a protocol has not
+  taken yet (the rest was lost).
+
 ## 1.1.0
 
 - io_uring: a half-closed connection that the protocol keeps open made the
