@@ -412,7 +412,15 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             raise RuntimeError("Cannot run the event loop while another loop is running")
         new_task = not asyncio.isfuture(future)
         future = asyncio.ensure_future(future, loop=self)
-        future.add_done_callback(_stop_when_done)
+        running = True
+
+        def stop_when_done(fut):
+            # Called after this run has ended if it was interrupted (Ctrl-C) or
+            # stopped just as the future completed: the next run goes on.
+            if running:
+                _stop_when_done(fut)
+
+        future.add_done_callback(stop_when_done)
         try:
             self.run_forever()
         except BaseException:
@@ -421,7 +429,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 future.exception()
             raise
         finally:
-            future.remove_done_callback(_stop_when_done)
+            running = False
+            future.remove_done_callback(stop_when_done)
         if not future.done():
             raise RuntimeError("Event loop stopped before Future completed.")
         return future.result()

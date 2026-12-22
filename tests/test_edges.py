@@ -11,6 +11,8 @@ import sys
 
 import pytest
 
+import ringloop
+
 from .test_loop import HOST, Recorder, backend, run, settle, tls  # noqa: F401  (fixtures)
 from .test_passed_sockets import is_open, stream_pair
 
@@ -227,3 +229,33 @@ def test_signals_to_a_child_that_has_exited(backend):
             process.kill()
 
     run(main(), backend)
+
+
+# -- run_until_complete() ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("how", ["interrupt", "stop"])
+def test_a_run_that_ends_as_its_future_completes_does_not_stop_the_next(backend, how):
+    # asyncio did the same until gh-158406. After Ctrl-C, asyncio.run()
+    # could raise a RuntimeError and leave out a part of its cleanup.
+    def interrupt():
+        raise KeyboardInterrupt
+
+    loop = ringloop.new_event_loop(backend=backend)
+    try:
+        async def main():
+            loop.call_soon(interrupt) if how == "interrupt" else loop.stop()
+            return 1
+
+        async def later():
+            await asyncio.sleep(0.01)
+            return 2
+
+        if how == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                loop.run_until_complete(main())
+        else:
+            assert loop.run_until_complete(main()) == 1
+        assert loop.run_until_complete(later()) == 2
+    finally:
+        loop.close()
