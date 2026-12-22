@@ -1369,7 +1369,7 @@ cdef class Transport:
         if core.uring:
             if self.send_inflight:
                 return  # the send's completion flushes the rest
-            if not core.send_now or self.proto_paused:
+            if not core.send_now or self.proto_paused or self.closing:
                 self._queue_send()
                 return
         elif self.pollout:
@@ -3248,7 +3248,8 @@ cdef class Core:
         # io_uring: the completion of a queued send ends the wait that
         # follows, for nothing: the loop then enters the kernel a second time
         # to wait for input. When there is only one send and the loop is about
-        # to sleep, a plain send() saves that turn.
+        # to sleep, a plain send() saves that turn. (Not on a connection that
+        # closes after it: that turn is needed anyway.)
         self.send_now = self.uring and n == 1 and not PyList_GET_SIZE((<LoopCore>self.loop).ready)
         i = 0
         try:
