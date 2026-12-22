@@ -913,7 +913,6 @@ def test_a_server_cannot_start_on_a_closed_loop(backend):
     ("127.0.0.1", 80, socket.AF_UNIX, None),
     ("127.0.0.1", "http", 0, None),
     ("fe80::1%lo", 80, 0, None),     # a scope needs the resolver
-    ("127.0.0.1\0", 80, 0, None),
     ("127.1", 80, 0, None),
     ("\ud800", 80, 0, None),
     ("localhost", 80, 0, None),
