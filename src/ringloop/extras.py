@@ -18,7 +18,7 @@ import threading
 import warnings
 from asyncio.trsock import TransportSocket
 
-from ._core import DatagramIO
+from ._core import DatagramIO, hold_socket, let_go_socket
 from ._core import Transport as StreamTransport
 from ._owner import loop_owned, loop_owned_close
 
@@ -626,6 +626,7 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
             self._recvfrom = io.recvfrom
             if not address or self._extra["peername"]:
                 self._io = io
+        hold_socket(sock)
         loop.call_soon(protocol.connection_made, self)
         loop.call_soon(self._add_reader)
         if waiter is not None:
@@ -815,9 +816,12 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
         try:
             self._protocol.connection_lost(exc)
         finally:
-            self._sock.close()
-            self._sock = None
+            self._close_socket()
             self._protocol = None
+
+    def _close_socket(self):
+        sock, self._sock = self._sock, None
+        let_go_socket(sock)
 
     def __repr__(self):
         return _describe(self, self._fileno, self._sock is None)
@@ -825,7 +829,7 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
     def __del__(self, _warn=warnings.warn):
         if getattr(self, "_sock", None) is not None:
             _warn(f"unclosed transport {self!r}", ResourceWarning, source=self)
-            self._sock.close()
+            self._close_socket()
 
 
 class _SendfileDrain(asyncio.Protocol):

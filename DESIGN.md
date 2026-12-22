@@ -37,6 +37,8 @@ asyncio.run(main(), loop_factory=ringloop.new_event_loop)
   loop factory to run other projects' test suites on ringloop.
 - `asyncio.staggered.staggered_race` runs the connection attempts of Happy
   Eyeballs (the module has an `__all__`, but is not in the documentation).
+- A socket passed as `sock=` is held through its private `_io_refs` and
+  `_decref_socketios()`, as uvloop does (see "Known gaps").
 - `start_tls` on the server side moves bytes a `StreamReader` has already
   buffered (the client's ClientHello) into the TLS layer, through the
   reader's private `_buffer`, exactly as asyncio does (gh-142352). There is
@@ -231,6 +233,8 @@ thread runs it, the thread calling into it. That thread is the loop's
   nothing. On epoll a write of 16 KiB or more always tries this first,
   with `sendmsg` straight from the caller's memory; only what the socket did
   not take is copied.
+- **`write()` after `close()` sends nothing.** asyncio drops it too, but only
+  if the output buffer was empty at the `close()`.
 - **Output is copied, into pooled buffers.** A transport takes a buffer from
   a per-loop pool on its first write and gives it back when the send
   completes, so idle connections hold none. The copy is ~1 µs for 16 KiB.
@@ -353,10 +357,14 @@ thread runs it, the thread calling into it. That thread is the loop's
 - Pipes and subprocesses are correct but not accelerated. Of a datagram
   endpoint only the system calls are native, one per datagram: no
   `recvmmsg`, no `sendmmsg`, no segmentation offload.
-- Stream and datagram transports use the descriptor number. If a program
-  passes `sock=` and closes that socket itself while the transport is open,
-  the number may come to name another file. asyncio, which calls the socket
-  object, gets `EBADF` there. Close the transport, not the socket.
+- Transports and servers use the descriptor number. So that it cannot come to
+  name another file while they do, they count as a user of a socket passed as
+  `sock=`, the way `socket.makefile()` does (`hold_socket`): if the program
+  closes that socket, the connection goes on until the transport is closed
+  (as under uvloop; asyncio gets `EBADF`). This does not cover
+  `sock.detach()`: whoever takes the descriptor from an open transport and
+  closes it may send its bytes elsewhere. Pipe transports use the number
+  too, as asyncio's do.
 - Not done: zero-copy send, registered file descriptors, and, on io_uring,
   large writes by reference (epoll does that).
 - The engine is Linux only. Elsewhere `ringloop.run()` and

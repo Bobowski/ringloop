@@ -10,6 +10,7 @@ client connections, and the `sock_*` coroutines.
 import asyncio
 import collections.abc
 import concurrent.futures
+import contextvars
 import errno
 import functools
 import inspect
@@ -214,7 +215,7 @@ class Server(asyncio.AbstractServer):
                 armed.append(sock)
         except BaseException:
             for sock in armed:
-                self._loop._core.unlisten(sock)
+                self._loop._core.unlisten(sock, self)
             raise
         self._serving = True
 
@@ -253,7 +254,7 @@ class Server(asyncio.AbstractServer):
             self._unlink_unix_path(sock)
             # The core closes the socket: at once, or (io_uring) as soon as no
             # queued request names its descriptor any more.
-            self._loop._core.unlisten(sock)
+            self._loop._core.unlisten(sock, self)
         self._serving = False
         if self._serving_forever_fut is not None and not self._serving_forever_fut.done():
             self._serving_forever_fut.cancel()
@@ -652,7 +653,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             if not self._signal_handlers:
                 self._close_signal_socket()
             raise RuntimeError(str(exc)) from None
-        self._signal_handlers[sig] = (callback, args)
+        # Each handler runs in the context it was added in, as under asyncio.
+        self._signal_handlers[sig] = (callback, args, contextvars.copy_context())
         try:
             signal.signal(sig, _noop_signal_handler)
             signal.siginterrupt(sig, False)
@@ -695,8 +697,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         for signum in data:
             entry = self._signal_handlers.get(signum)
             if entry is not None:
-                callback, args = entry
-                self.call_soon(callback, *args)
+                callback, args, context = entry
+                self.call_soon(callback, *args, context=context)
 
     def _close_signal_socket(self):
         rsock, wsock = self._signal_rsock, self._signal_wsock
@@ -836,15 +838,16 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
 
     def _make_tls_transport(self, sock, protocol, sslcontext, waiter=None, *,
                             server_side=False, server_hostname=None, extra=None,
-                            server=None, handshake_timeout=None, shutdown_timeout=None):
+                            server=None, handshake_timeout=None, shutdown_timeout=None,
+                            passed=True):
         tls = SSLTransport(
             self, protocol, sslcontext, waiter, server_side, server_hostname,
             handshake_timeout, shutdown_timeout)
-        self._core.make_transport(sock, tls, None, extra, server)
+        self._core.make_transport(sock, tls, None, extra, server, passed)
         return tls
 
     async def _transport_for(self, sock, protocol_factory, ssl, server_hostname,
-                             handshake_timeout, shutdown_timeout, *, server_side=False):
+                             handshake_timeout, shutdown_timeout, *, server_side=False, passed=True):
         try:
             sock.setblocking(False)
             protocol = protocol_factory()
@@ -859,9 +862,10 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 transport = self._make_tls_transport(
                     sock, protocol, sslcontext, waiter, server_side=server_side,
                     server_hostname=server_hostname,
-                    handshake_timeout=handshake_timeout, shutdown_timeout=shutdown_timeout)
+                    handshake_timeout=handshake_timeout, shutdown_timeout=shutdown_timeout,
+                    passed=passed)
             else:
-                transport = self._core.make_transport(sock, protocol, waiter, None, None)
+                transport = self._core.make_transport(sock, protocol, waiter, None, None, passed)
         except BaseException:
             sock.close()  # no transport owns it
             raise
@@ -932,8 +936,9 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         if ssl_shutdown_timeout is not None and not ssl:
             raise ValueError("ssl_shutdown_timeout is only meaningful with ssl")
 
+        passed = sock is not None
         if host is not None or port is not None:
-            if sock is not None:
+            if passed:
                 raise ValueError("host/port and sock can not be specified at the same time")
             infos = await self._resolve(host, port, family=family, proto=proto, flags=flags)
             local_infos = None
@@ -989,7 +994,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 raise ValueError(f"A Stream Socket was expected, got {sock!r}")
         return await self._transport_for(
             sock, protocol_factory, ssl, server_hostname,
-            ssl_handshake_timeout, ssl_shutdown_timeout)
+            ssl_handshake_timeout, ssl_shutdown_timeout, passed=passed)
 
     async def _connect_one(self, info, local_infos):
         family, type_, proto, _, address = info
@@ -1050,8 +1055,9 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 raise ValueError("ssl_handshake_timeout is only meaningful with ssl")
             if ssl_shutdown_timeout is not None:
                 raise ValueError("ssl_shutdown_timeout is only meaningful with ssl")
+        passed = sock is not None
         if path is not None:
-            if sock is not None:
+            if passed:
                 raise ValueError("path and sock can not be specified at the same time")
             path = os.fspath(path)
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0)
@@ -1068,7 +1074,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 raise ValueError(f"A UNIX Domain Stream Socket was expected, got {sock!r}")
         return await self._transport_for(
             sock, protocol_factory, ssl, server_hostname,
-            ssl_handshake_timeout, ssl_shutdown_timeout)
+            ssl_handshake_timeout, ssl_shutdown_timeout, passed=passed)
 
     async def connect_accepted_socket(
             self, protocol_factory, sock, *, ssl=None,
