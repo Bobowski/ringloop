@@ -4387,6 +4387,9 @@ cdef class LoopCore:
                     if not th.cancelled_c():
                         break
                     timers_pop(timers)
+                    # Dropped before the next look at the heap: a finalizer may
+                    # set a timer that comes first.
+                    th = None
                 th = None
         if not PyList_GET_SIZE(self.ready) and not ll_load_int(&self._stopping):
             # About to sleep: run pending Python signal handlers first. They
@@ -4396,10 +4399,9 @@ cdef class LoopCore:
         if (PyList_GET_SIZE(self.ready) or ll_load_int(&self._stopping)
                 or PyList_GET_SIZE(self._core.dirty)
                 or self._core._has_completions()):
-            # dirty: under epoll the flush above can empty a buffer and call
-            # resume_writing(), and what that writes waits for the next turn's
-            # flush; there is nothing to wake the loop for it. (Under io_uring
-            # the flush only queues sends, so dirty is empty here.)
+            # dirty: the flush above can call resume_writing(), and what that
+            # writes waits for the next turn's flush; there is nothing to wake
+            # the loop for it.
             timeout = 0
         elif PyList_GET_SIZE(timers):
             timeout = timers_top(timers)._when - monotonic()
@@ -4423,6 +4425,7 @@ cdef class LoopCore:
                 timers_pop(timers)
                 if not th.cancelled_c():
                     PyList_Append(self.ready, th)
+                th = None  # here, for the same reason
             th = None
 
         # Run what is ready now; what these callbacks schedule waits for the
