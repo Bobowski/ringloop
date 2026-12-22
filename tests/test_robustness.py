@@ -265,6 +265,25 @@ def test_a_loop_that_never_sleeps_sees_everything(backend):
     run(main(), backend)
 
 
+def test_a_wake_up_that_came_while_the_loop_was_busy_loses_no_later_one(backend):
+    # No socket: the epoll set holds only the wake-up descriptor, and turns
+    # that do not wait leave it alone. Posts that arrive during such turns, and
+    # posts that arrive when the loop sleeps again, all run.
+    async def main():
+        loop = asyncio.get_running_loop()
+        for _ in range(20):
+            busy, asleep = loop.create_future(), loop.create_future()
+            thread = threading.Thread(target=loop.call_soon_threadsafe, args=(busy.set_result, None))
+            thread.start()
+            while not busy.done():
+                await asyncio.sleep(0)
+            thread.join()
+            threading.Timer(0.002, loop.call_soon_threadsafe, (asleep.set_result, None)).start()
+            await asyncio.wait_for(asleep, 5)
+
+    ringloop.run(main(), backend=backend)
+
+
 def test_more_requests_than_the_submission_queue_holds(backend):
     if backend != "uring":
         pytest.skip("io_uring only")

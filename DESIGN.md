@@ -247,7 +247,8 @@ thread runs it, the thread calling into it. That thread is the loop's
   flag of their own), so without news and without a request to submit there is
   no `io_uring_enter`. A task that awaits a few futures before it answers saves
   one call for each. The turn that sleeps always enters. epoll has no such
-  flag: there each turn asks with `epoll_wait`.
+  flag: there each turn asks with `epoll_wait`, unless the loop has no socket
+  and no `add_reader` / `add_writer` at all.
 - **Output is copied, into pooled buffers.** A transport takes a buffer from
   a per-loop pool on its first write and gives it back when the send
   completes, so idle connections hold none. The copy is ~1 µs for 16 KiB.

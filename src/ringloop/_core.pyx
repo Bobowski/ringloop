@@ -3387,7 +3387,9 @@ cdef class Core:
             # of its own so far (only callbacks, timers, add_reader/add_writer
             # and the wake-up fd, which live in the epoll set either way)
             # waits here and creates no ring.
-            self._epoll_turn(ns)
+            if wait or self.watch or self.live:
+                self._epoll_turn(ns)
+            # else only the wake-up fd is in the set, and it is for ending a wait.
             return
         if not self.epoll_armed:
             ll_prep_poll(&self.ring, self.epfd, POLLIN, OP_EPOLL)
