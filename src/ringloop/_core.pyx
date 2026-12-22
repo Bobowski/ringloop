@@ -3163,7 +3163,6 @@ cdef class Core:
             return False
         old = ent[slot]
         ent[slot] = None
-        old.cancel()
         gen = <uint32_t>ent[2]
         if ent[0] is None and ent[1] is None:
             del self.watch[fd]
@@ -3180,6 +3179,7 @@ cdef class Core:
         if not self.closed and (holder is None or (
                 self.uring and not (type(holder) is Transport and (<Transport>holder).in_epoll))):
             self._watch_sync(fd, gen, ent[0] is not None, ent[1] is not None, True, False)
+        old.cancel()  # last: a finalizer may add or remove watches of this descriptor
         return True
 
     # -- factories -----------------------------------------------------------

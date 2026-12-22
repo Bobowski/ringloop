@@ -238,3 +238,32 @@ def test_nothing_scheduled_runs_in_a_forked_child(backend):
     assert ran == ["call_soon", "timer"]
     peer.close()
     loop.close()
+
+
+def test_a_finalizer_may_change_the_watches_of_the_descriptor_being_removed(backend):
+    # remove_reader() drops the last reference to the reader's object.
+    ran = []
+
+    class Watcher:
+        def ready(self):
+            pass
+
+        def __del__(self):
+            loop.remove_writer(ours)
+            if readd:
+                loop.add_reader(ours, ran.append, "new reader")
+
+    loop = ringloop.new_event_loop(backend=backend)
+    for readd in (False, True):
+        ours, peer = socket.socketpair()
+        loop.add_reader(ours, Watcher().ready)
+        loop.add_writer(ours, ran.append, "writer")
+        assert loop.remove_reader(ours)
+        peer.send(b"x")
+        loop.call_later(0.02, loop.stop)
+        loop.run_forever()
+        assert set(ran) == ({"new reader"} if readd else set())
+        assert loop.remove_reader(ours) is readd
+        ours.close()
+        peer.close()
+    loop.close()
