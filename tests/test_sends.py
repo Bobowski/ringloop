@@ -19,8 +19,11 @@ from .test_loop import Recorder, backend, run  # noqa: F401  (fixture)
 
 async def full_socket(loop):
     """A transport whose socket takes nothing more, with an empty write
-    buffer, and the peer that has not read yet."""
-    ours, peer = tcp_pair()
+    buffer, and the peer that has not read yet. A Unix socket: TCP takes a
+    little more some 50 ms after it refused, without any reader."""
+    ours, peer = socket.socketpair()
+    ours.setblocking(False)
+    peer.settimeout(20)
     ours.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 30_000)
     filled = 0
     try:
