@@ -3305,7 +3305,7 @@ cdef class Core:
             while i < n:
                 t = <Transport>(<PyListObject *>dirty).ob_item[i]
                 i += 1
-                if t.proto_paused and not self.uring:
+                if t.proto_paused:
                     t._flush_in_context()  # this may call resume_writing()
                 else:
                     t._flush()
