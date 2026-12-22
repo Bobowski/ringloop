@@ -10,6 +10,7 @@ client connections, and the `sock_*` coroutines.
 import asyncio
 import collections.abc
 import concurrent.futures
+import contextvars
 import errno
 import functools
 import inspect
@@ -652,7 +653,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             if not self._signal_handlers:
                 self._close_signal_socket()
             raise RuntimeError(str(exc)) from None
-        self._signal_handlers[sig] = (callback, args)
+        # Each handler runs in the context it was added in, as under asyncio.
+        self._signal_handlers[sig] = (callback, args, contextvars.copy_context())
         try:
             signal.signal(sig, _noop_signal_handler)
             signal.siginterrupt(sig, False)
@@ -695,8 +697,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         for signum in data:
             entry = self._signal_handlers.get(signum)
             if entry is not None:
-                callback, args = entry
-                self.call_soon(callback, *args)
+                callback, args, context = entry
+                self.call_soon(callback, *args, context=context)
 
     def _close_signal_socket(self):
         rsock, wsock = self._signal_rsock, self._signal_wsock

@@ -2,6 +2,8 @@
 
 import asyncio
 import contextvars
+import os
+import signal
 import socket
 
 import pytest
@@ -62,4 +64,36 @@ def test_resume_writing_at_the_end_of_a_turn_has_a_context(backend, raises):
         server.close()
 
     peer = None
+    run(main(), backend)
+
+
+def test_a_signal_handler_runs_in_the_context_it_was_added_in(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        seen = []
+
+        async def add(name, sig):
+            VAR.set(name)
+            loop.add_signal_handler(sig, lambda: seen.append((sig, VAR.get())))
+
+        async def kill(*sigs):
+            seen.clear()
+            for sig in sigs:
+                os.kill(os.getpid(), sig)
+            async with asyncio.timeout(10):
+                while len(seen) < len(sigs):
+                    await asyncio.sleep(0.001)
+            return sorted(seen)
+
+        one, two = sorted((signal.SIGUSR1, signal.SIGUSR2))
+        try:
+            await asyncio.create_task(add("first", one))
+            await asyncio.create_task(add("second", two))
+            assert await kill(one, two) == [(one, "first"), (two, "second")]
+            await asyncio.create_task(add("third", one))  # replaces the first
+            assert await kill(one, two) == [(one, "third"), (two, "second")]
+        finally:
+            loop.remove_signal_handler(one)
+            loop.remove_signal_handler(two)
+
     run(main(), backend)
