@@ -371,6 +371,7 @@ cdef class Transport:
     cdef bint eof_out_pending
     cdef bint proto_paused
     cdef bint stash_eof
+    cdef bint resuming_stash    # _resume_stash() is delivering: resume_reading() leaves the rest to it
     cdef int stash_err          # uring: a read error that arrived while paused (errno), reported after the stash
     cdef bint sendfile_active   # loop.sendfile() has the write side: write() is refused
     cdef bint wpoll_armed       # uring: a poll for "writable" is outstanding
@@ -534,6 +535,11 @@ cdef class Transport:
         cdef Core core = self.core
         if self.closed or self.eof_in or self.stash_eof or self.stash_err:
             return  # the end of input (or an error) is known, just not delivered yet
+        if self.stash is not None:
+            # _resume_stash() arms it once the stash is delivered. Armed now
+            # it would add up to 256 buffers each time the protocol pauses and
+            # resumes, and memory would grow as long as the peer sends faster.
+            return
         if core.uring:
             if not self.recv_armed:
                 ll_prep_recv_multishot(&core.ring, self.fd, ud_of(self, OP_RECV))
@@ -701,13 +707,14 @@ cdef class Transport:
         cdef list chunks
         cdef bytes chunk
         cdef Py_ssize_t i
-        if self.closing or not self.reading:
+        if self.closing or not self.reading or self.resuming_stash:
             return
         chunks = self.stash
         self.stash = None
         if chunks is not None:
             for i in range(len(chunks)):
                 chunk = chunks[i]
+                self.resuming_stash = True
                 try:
                     self._deliver(PyBytes_AS_STRING(chunk), PyBytes_GET_SIZE(chunk))
                 except BaseException:
@@ -720,6 +727,8 @@ cdef class Transport:
                     if not self.closing:
                         self.loop.call_soon(self._resume_stash, context=self.ctx)
                     raise
+                finally:
+                    self.resuming_stash = False
                 if self.closing:
                     return
                 if not self.reading:
@@ -767,6 +776,8 @@ cdef class Transport:
         if self.reading or self.closing:
             return
         self.reading = True
+        if self.resuming_stash:
+            return  # called from data_received(): more input than this piece is waiting
         if self.stash is not None or self.stash_eof or self.stash_err:
             self.loop.call_soon(self._resume_stash, context=self.ctx)
         else:

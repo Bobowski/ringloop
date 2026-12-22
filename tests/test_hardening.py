@@ -695,3 +695,69 @@ def test_python_m_ringloop_says_what_this_system_gets():
     assert proc.returncode == 0, proc.stderr
     assert ringloop.__version__ in proc.stdout and "a new loop uses: " in proc.stdout
     assert ("io_uring: available" in proc.stdout) or ("failed with" in proc.stdout)
+
+
+# -- input that piles up while the protocol pauses ---------------------------------
+
+@pytest.mark.parametrize("twice", [False, True], ids=["pause", "pause-resume-pause"])
+@pytest.mark.parametrize("turns", [1, 2, 3])
+def test_a_slow_reader_does_not_pile_up_input(backend, turns, twice):
+    """The protocol pauses for every piece and resumes a few turns later, as
+    servers do with a request body, and the peer keeps the socket full. What
+    was sent and not yet delivered stays in the kernel: under io_uring each
+    pause and resume could take in more than it gave out, without limit."""
+    piece = b"x" * 16000
+    cycles = 300
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        ours, peer = socket.socketpair()
+        ours.setblocking(False)
+        peer.setblocking(False)
+        sent = 0
+
+        def fill():
+            nonlocal sent
+            try:
+                while True:
+                    # A read ends at a piece that carries a descriptor, so no
+                    # receive buffer is full and the stream is never "bulk".
+                    sent += socket.send_fds(peer, [piece], [peer.fileno()])
+            except BlockingIOError:
+                pass
+
+        class Slow(asyncio.Protocol):
+            received = cycles_done = 0
+
+            def connection_made(self, transport):
+                self.transport = transport
+                fill()
+
+            def data_received(self, data):
+                self.received += len(data)
+                self.cycles_done += 1
+                if self.cycles_done == cycles:
+                    done.set_result(sent - self.received)
+                self.transport.pause_reading()
+                if twice:
+                    self.transport.resume_reading()
+                    self.transport.pause_reading()
+                self.later(turns)
+
+            def later(self, n):
+                if done.done():
+                    return
+                fill()
+                if n:
+                    loop.call_soon(self.later, n - 1)
+                else:
+                    self.transport.resume_reading()
+
+        transport, protocol = await loop.connect_accepted_socket(Slow, ours)
+        waiting = await asyncio.wait_for(done, 30)
+        transport.abort()
+        peer.close()
+        return waiting
+
+    assert run(main(), backend) < 2 << 20
