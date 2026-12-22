@@ -333,6 +333,10 @@ thread runs it, the thread calling into it. That thread is the loop's
 - Pipes and subprocesses are correct but not accelerated. Of a datagram
   endpoint only the system calls are native, one per datagram: no
   `recvmmsg`, no `sendmmsg`, no segmentation offload.
+- Stream and datagram transports use the descriptor number. If a program
+  passes `sock=` and closes that socket itself while the transport is open,
+  the number may come to name another file. asyncio, which calls the socket
+  object, gets `EBADF` there. Close the transport, not the socket.
 - Not done: zero-copy send, registered file descriptors, and, on io_uring,
   large writes by reference and reads straight into a `BufferedProtocol`'s
   buffer (epoll does both; bulk transfers are where uvloop is ahead).
