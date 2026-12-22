@@ -53,6 +53,8 @@ Speed:
 - epoll: writes of 16 KiB and more go out from the caller's memory, and a
   `BufferedProtocol` with a large buffer is read into directly.
 - Closing and opening connections costs about 10 % fewer instructions.
+- UDP: a datagram there and back costs a third of the instructions and two
+  thirds of the CPU time; that is now less than under uvloop.
 
 ## 1.1.0
 

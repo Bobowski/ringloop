@@ -2,7 +2,8 @@
 subprocesses, datagram endpoints, sendfile.
 
 Written in Python on `add_reader` / `add_writer`. Correct first; none of it
-is on a hot path for an HTTP server.
+is on a hot path for an HTTP/1 server. Datagrams are (HTTP/3, DNS), so their
+two system calls are in the core (`_core.DatagramIO`).
 """
 
 import asyncio
@@ -17,6 +18,7 @@ import threading
 import warnings
 from asyncio.trsock import TransportSocket
 
+from ._core import DatagramIO
 from ._core import Transport as StreamTransport
 from ._owner import loop_owned, loop_owned_close
 
@@ -617,6 +619,13 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
         self._paused = False
         self._writer_added = False
         self._conn_lost = 0
+        self._io = None  # set: sendto() may try the core first
+        self._recvfrom = self._sock_recvfrom
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            io = DatagramIO(loop._core, self._fileno, sock.family, bool(self._extra["peername"]))
+            self._recvfrom = io.recvfrom
+            if not address or self._extra["peername"]:
+                self._io = io
         loop.call_soon(protocol.connection_made, self)
         loop.call_soon(self._add_reader)
         if waiter is not None:
@@ -646,20 +655,21 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
     def get_write_buffer_size(self):
         return self._buffer_size
 
+    def _sock_recvfrom(self):
+        try:
+            return self._sock.recvfrom(self.max_size)
+        except (BlockingIOError, InterruptedError):
+            return None
+
     def _read_ready(self):
         # Up to max_reads datagrams per wake-up (as libuv takes 32), not one:
         # under a burst each datagram otherwise costs a turn of the loop,
         # and the socket's buffer overflows sooner.
-        if self._conn_lost or self._paused:
-            return
-        recvfrom = self._sock.recvfrom
         for _ in range(self.max_reads):
             if self._conn_lost or self._closing or self._paused:
                 return  # the protocol closed or paused the transport
             try:
-                data, addr = recvfrom(self.max_size)
-            except (BlockingIOError, InterruptedError):
-                return
+                received = self._recvfrom()
             except OSError as exc:
                 self._protocol.error_received(exc)
                 return
@@ -668,10 +678,22 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
             except BaseException as exc:
                 self._fatal_error(exc, "Fatal read error on datagram transport")
                 return
-            self._protocol.datagram_received(data, addr)
+            if received is None:
+                return
+            self._protocol.datagram_received(*received)
+
+    def sendto(self, data, addr=None):
+        if self._io is not None and not self._buffer and not self._closing:
+            try:
+                if self._io.sendto(data, addr):
+                    return
+            except OSError as exc:
+                self._protocol.error_received(exc)
+                return
+        self._sendto(data, addr)
 
     @loop_owned
-    def sendto(self, data, addr=None):
+    def _sendto(self, data, addr):
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f"data argument must be a bytes-like object, not {type(data).__name__!r}")
         if self._address:

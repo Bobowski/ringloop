@@ -21,7 +21,7 @@ asyncio.run(main(), loop_factory=ringloop.new_event_loop)
 | `ll_sync.h` (C) | Atomic loads, stores and compare-and-swap for the few fields other threads touch |
 | `loop.py` | `Loop`: run / stop / close, tasks, exception handler, executors, DNS, signals, `sock_*`, `create_server`, `create_connection`, Unix sockets, `start_tls`; `Server` |
 | `tls.py` | The import name of `SSLTransport` |
-| `extras.py` | Pipes, subprocesses, datagram endpoints (Python on `add_reader` / `add_writer`); `sendfile` |
+| `extras.py` | Pipes, subprocesses, datagram endpoints (Python on `add_reader` / `add_writer`, with the system calls of UDP in `_core.DatagramIO`); `sendfile` |
 | `__init__.py` | `run`, `new_event_loop`; on systems other than Linux these hand out asyncio's loop |
 
 ### What it still touches that is not plainly public
@@ -330,7 +330,9 @@ thread runs it, the thread calling into it. That thread is the loop's
   reserved byte set, which only such a kernel takes. The same defect is in
   the unregister call, which the engine does not use (closing the ring
   frees the buffer ring).
-- Pipes, subprocesses and UDP are correct but not accelerated.
+- Pipes and subprocesses are correct but not accelerated. Of a datagram
+  endpoint only the system calls are native, one per datagram: no
+  `recvmmsg`, no `sendmmsg`, no segmentation offload.
 - Not done: zero-copy send, registered file descriptors, and, on io_uring,
   large writes by reference and reads straight into a `BufferedProtocol`'s
   buffer (epoll does both; bulk transfers are where uvloop is ahead).

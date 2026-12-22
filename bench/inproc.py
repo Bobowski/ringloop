@@ -279,6 +279,39 @@ async def read_1m(loop):
     return await _bulk(loop, 600, 1024 * 1024, upload=True)
 
 
+async def udp_echo(loop, n=20_000, clients=8):
+    # A datagram there and back, for several clients of one endpoint.
+    done = loop.create_future()
+    left = [n]
+    payload = b"x" * 100
+
+    class Server(asyncio.DatagramProtocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def datagram_received(self, data, addr):
+            self.transport.sendto(data, addr)
+
+    class Client(Server):
+        def datagram_received(self, data, addr):
+            left[0] -= 1
+            if left[0] > 0:
+                self.transport.sendto(payload)
+            elif not done.done():
+                done.set_result(None)
+
+    server, _ = await loop.create_datagram_endpoint(Server, local_addr=("127.0.0.1", 0))
+    address = server.get_extra_info("sockname")
+    transports = [(await loop.create_datagram_endpoint(Client, remote_addr=address))[0] for _ in range(clients)]
+    for transport in transports:
+        transport.sendto(payload)
+    await done
+    for transport in (server, *transports):
+        transport.close()
+    await asyncio.sleep(0)
+    return n
+
+
 async def connect_close(loop, n=3_000):
     server = await loop.create_server(asyncio.Protocol, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -330,7 +363,7 @@ async def tls_echo(loop, n=20_000):
 
 
 CASES = [call_soon_batch, call_soon_chain, sleep0, tasks, timer_churn, timer_fire,
-         threadsafe, sock_pingpong, transport_pingpong, stream_echo, tls_echo, connect_close,
+         threadsafe, sock_pingpong, transport_pingpong, stream_echo, tls_echo, udp_echo, connect_close,
          write_32k, write_1m, read_1m]
 
 
