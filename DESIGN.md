@@ -33,8 +33,10 @@ asyncio.run(main(), loop_factory=ringloop.new_event_loop)
   `ProcessTransport` provides it.
 - `get_extra_info("socket")` returns `asyncio.trsock.TransportSocket`, the
   same restricted view asyncio returns.
-- `ringloop.pytest_plugin` (test tooling only) swaps the default policy's
-  loop factory to run other projects' test suites on ringloop.
+- `ringloop.install()`, and `ringloop.pytest_plugin` through it, sets a
+  subclass of asyncio's default event loop policy
+  (`asyncio.unix_events._UnixDefaultEventLoopPolicy`,
+  `asyncio.events._set_event_loop_policy`). Python 3.16 removes both.
 - `asyncio.staggered.staggered_race` runs the connection attempts of Happy
   Eyeballs (the module has an `__all__`, but is not in the documentation).
 - A socket passed as `sock=` is held through its private `_io_refs` (and
@@ -90,7 +92,7 @@ or the new ring cannot be created (out of memory or descriptors; it is
 created before the old one is dropped).
 
 The backend is chosen, and the ring created, when the loop opens its first
-socket (or is asked for `loop.backend`). Until then the loop waits in
+stream transport or server (or is asked for `loop.backend`). Until then the loop waits in
 `epoll_wait`: callbacks, timers, `add_reader` / `add_writer` and the wake-up
 eventfd need nothing else. A program that only runs tasks, timers or
 subprocesses never creates a ring, and a test suite that makes a loop per
@@ -321,6 +323,14 @@ thread runs it, the thread calling into it. That thread is the loop's
   the BIO nor OpenSSL has bytes left instead of reading until
   `SSLWantReadError`; this relies on OpenSSL taking one record at a time
   from the BIO (no read-ahead, which `ssl` never enables).
+- **What a TLS peer can make the loop keep is bounded.** `resume_reading()`
+  lets the socket be read again at once only if little ciphertext is waiting;
+  otherwise the program takes some first. Else a protocol that pauses after
+  every buffer would take in more than it gives out. And OpenSSL answers some
+  input by itself (a request for a renegotiation, a KeyUpdate): after 64 KiB of
+  such answers since `pause_writing()`, the peer is not read until
+  `resume_writing()`. What the program wrote does not count: two peers that
+  both write before they read must not wait for each other.
 - **TLS always says goodbye.** When the peer ends its TCP side without a
   `close_notify`, the transport still sends its own before it closes, as RFC
   8446 (6.1) asks. A client that half-closed and reads on can then tell a

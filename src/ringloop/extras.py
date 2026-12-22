@@ -11,7 +11,9 @@ import collections
 import errno
 import logging
 import os
+import signal
 import socket
+import ssl
 import stat
 import subprocess
 import threading
@@ -421,17 +423,14 @@ class ProcessTransport(asyncio.SubprocessTransport):
     def _wait_in_thread(self, proc):
         # Wait without reaping (WNOWAIT) so the PID stays reserved until
         # _on_exit() reaps it on the loop thread and sets self._returncode.
-        reaped = False
         try:
             os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
-        except (AttributeError, OSError):
-            proc.wait()
-            reaped = True
+        except ChildProcessError:
+            pass  # somebody else took its status: see _on_exit()
         try:
             self._loop.call_soon_threadsafe(self._on_exit)
         except RuntimeError:
-            if not reaped:
-                proc.wait()
+            proc.wait()
 
     async def _connect_pipes(self, waiter):
         handed = set()
@@ -495,15 +494,26 @@ class ProcessTransport(asyncio.SubprocessTransport):
             self._loop.remove_reader(self._pidfd)
             os.close(self._pidfd)
             self._pidfd = -1
-        if self._proc is None:
+        proc = self._proc
+        if proc is None:
             return
-        self._returncode = self._proc.wait()
+        if proc.returncode is None:
+            try:
+                os.waitid(os.P_PID, self._pid, os.WEXITED | os.WNOWAIT)
+            except ChildProcessError:
+                # Somebody else took the status (SIGCHLD is ignored, or the
+                # program calls waitpid(-1)). Popen would say 0, a success.
+                proc.returncode = 255
+                logging.getLogger("asyncio").warning(
+                    "child process pid %d: exit status already read, reporting returncode 255",
+                    self._pid)
+        self._returncode = proc.wait()
         self._call(self._protocol.process_exited)
+        self._try_finish()  # first, as asyncio: connection_lost() runs before a waiting task
         for waiter in self._exit_waiters:
             if not waiter.cancelled():
                 waiter.set_result(self._returncode)
         self._exit_waiters = None
-        self._try_finish()
 
     def _try_finish(self):
         if self._returncode is None or self._finished:
@@ -537,21 +547,23 @@ class ProcessTransport(asyncio.SubprocessTransport):
         proto = self._pipes.get(fd)
         return proto.pipe if proto is not None else None
 
-    def _check_proc(self):
-        if self._proc is None or self._returncode is not None:
-            raise ProcessLookupError()
-
     def send_signal(self, signal):
-        self._check_proc()
-        self._proc.send_signal(signal)
+        if self._proc is None:
+            raise ProcessLookupError()
+        # As asyncio: nothing happens if the child has exited and only
+        # connection_lost() is still to come (a grandchild holds a pipe).
+        if self._returncode is None:
+            # Not Popen.send_signal(), which may take the exit status first.
+            try:
+                os.kill(self._pid, signal)
+            except ProcessLookupError:
+                pass
 
     def terminate(self):
-        self._check_proc()
-        self._proc.terminate()
+        self.send_signal(signal.SIGTERM)
 
     def kill(self):
-        self._check_proc()
-        self._proc.kill()
+        self.send_signal(signal.SIGKILL)
 
     @loop_owned
     def set_protocol(self, protocol):
@@ -1094,6 +1106,8 @@ class ExtrasMixin:
     # -- sendfile ------------------------------------------------------------
 
     async def sock_sendfile(self, sock, file, offset=0, count=None, *, fallback=True):
+        if isinstance(sock, ssl.SSLSocket):
+            raise TypeError("Socket cannot be of type SSLSocket")  # the file would go out in the clear
         if self._debug and sock.gettimeout() != 0:
             raise ValueError("the socket must be non-blocking")
         if sock.type != socket.SOCK_STREAM:
