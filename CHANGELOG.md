@@ -35,6 +35,18 @@ what the right behaviour is (`results/2026-12-22-audit/`).
   `TypeError`.
 - Free-threaded builds: a child of `fork()` could hang when other threads
   were posting to a loop (about 1 fork in 100 under stress).
+- A program that closed the socket it had passed as `sock=` while the
+  transport was open could send that connection's bytes to whichever file got
+  the descriptor number next, and read its input. The socket now stays open
+  until the transport (or server) is closed: closing only the socket no
+  longer ends the connection.
+- `server.close()` did nothing if the program had already closed the listening
+  socket it passed; under io_uring the server went on accepting.
+- epoll: `resume_writing()` could run outside the connection's context.
+- A signal handler ran in the context of the loop's first
+  `add_signal_handler()` call instead of its own.
+- A `KeyboardInterrupt` in `eof_received()` left the connection open for good
+  if the program ran the loop again (and epoll spinning).
 
 Changes:
 

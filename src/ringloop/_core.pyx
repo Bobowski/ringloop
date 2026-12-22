@@ -483,6 +483,24 @@ _TransportClass.__name__ = _TransportClass.__qualname__ = "Transport"
 _TransportClass.__module__ = "ringloop"
 
 
+cpdef hold_socket(object sock):
+    """A program may close the socket it passed as `sock=` while a transport or
+    server still uses the descriptor. The number could then go to another
+    connection, and the bytes of this one with it. So count ourselves among the
+    users of the socket, as `socket.makefile()` does: the program's close()
+    takes effect when the last user lets go (`let_go_socket`)."""
+    if isinstance(sock, _socket.socket):
+        with cython.critical_section(sock):  # several loops may share a listening socket
+            sock._io_refs += 1
+
+
+cpdef let_go_socket(object sock):
+    """Undo hold_socket(); closes the socket if the program has meanwhile."""
+    if isinstance(sock, _socket.socket):
+        with cython.critical_section(sock):
+            sock._decref_socketios()
+
+
 cdef class Transport:
     """Stream transport over one connected socket."""
 
@@ -492,6 +510,7 @@ cdef class Transport:
     cdef object protocol
     cdef object server
     cdef object sock            # socket.socket, or None while we hold a bare fd
+    cdef bint sock_held         # `sock` was passed in: see hold_socket()
     cdef dict extra
     cdef object ctx             # contextvars.Context for protocol callbacks
     cdef object p_get_buffer
@@ -1861,6 +1880,9 @@ cdef class Transport:
     cdef void _finish_fd_close(self, int fd, object sock) noexcept:
         if sock is not None:
             try:
+                if self.sock_held:
+                    self.sock_held = False
+                    let_go_socket(sock)
                 sock.close()
             except OSError:
                 pass
@@ -2051,7 +2073,8 @@ cdef class Listener:
     cdef bint armed             # an accept is outstanding (uring) / registered (epoll)
     cdef bint paused            # backing off after running out of descriptors
     cdef bint closed
-    cdef bint fd_held           # closed, but the descriptor is ours to close later
+    cdef bint sock_held         # see hold_socket()
+    cdef bint close_late        # closed, but the socket stays open until _release()
     cdef sockaddr_storage peer  # filled in by the accept in progress (one at a time)
     cdef socklen_t peer_len
     cdef unsigned long last_turn  # uring: Core.turns when an accept last completed
@@ -2194,30 +2217,39 @@ cdef class Listener:
             # cancel (and everything queued before it) to the kernel now, so
             # the address is free as soon as the socket is closed.
             if ll_submit_all(&core.ring) == 0:
+                self._let_go()
                 sock.close()
             else:
                 # The kernel has not taken every queued request (this is not
                 # the ring's thread, or completions overflowed), and one may
                 # name this descriptor: keep it open until the accept's final
                 # completion, or until the ring goes.
-                sock.detach()
-                self.fd_held = True
+                self.close_late = True
             return  # released at the accept's final completion
         if not core.uring and self.armed and core.epfd >= 0:
             epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
         self.armed = False
-        if sock is not None:
+        self._let_go()
+        try:
+            sock.close()
+        except OSError:
+            pass
+        self._release()
+
+    cdef _let_go(self):
+        if self.sock_held:
+            self.sock_held = False
             try:
-                sock.close()
+                let_go_socket(self.sock)
             except OSError:
                 pass
-        self._release()
 
     cdef _release(self):
         """No request names the descriptor any more: forget the listener."""
-        if self.fd_held:
-            self.fd_held = False
-            c_close(self.fd)
+        self._let_go()
+        if self.close_late:
+            self.close_late = False
+            self.sock.close()
         self.sock = None
         self.ctx = None
         self.core.live.discard(self)
@@ -3138,6 +3170,8 @@ cdef class Core:
             c_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))
         ctx = copy_context()
         t._init(self, fd, sock, protocol, dict(extra) if extra else None, server, ctx)
+        hold_socket(sock)
+        t.sock_held = True
         loop = self.loop
         loop.call_soon(protocol.connection_made, t, context=ctx)
         if waiter is None:
@@ -3188,6 +3222,8 @@ cdef class Core:
             self._fd_del(l.fd, l)
             self.live.discard(l)
             raise
+        hold_socket(sock)
+        l.sock_held = True
 
     def unlisten(self, sock):
         """Stop accepting on `sock` and close it (now, or as soon as no
