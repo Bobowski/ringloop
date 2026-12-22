@@ -11,7 +11,7 @@ import pytest
 import ringloop
 
 from .test_bulk_input import tcp_pair
-from .test_loop import HOST, Recorder, backend, run  # noqa: F401  (fixture)
+from .test_loop import HOST, Recorder, backend, run, tls  # noqa: F401  (fixtures)
 
 VAR = contextvars.ContextVar("VAR", default="nobody")
 
@@ -166,3 +166,43 @@ def test_an_interrupt_in_eof_received(backend, before, interrupt):
     assert len(protocol.data) == size
     peer.close()
     loop.close()
+
+
+@pytest.mark.parametrize("size", [0, 5_000_000])
+@pytest.mark.parametrize("paused_before", [False, True])
+@pytest.mark.parametrize("secure", [False, True])
+def test_pause_reading_after_close(backend, tls, secure, paused_before, size):  # noqa: F811
+    # Flow control may not know that the connection closes. Over TLS the
+    # peer's goodbye is still to be read, else the end waits for the timeout.
+    class Server(Recorder):
+        def data_received(self, data):
+            if paused_before:
+                self.transport.pause_reading()
+            self.transport.write(bytes(size))
+            self.transport.close()
+            self.transport.pause_reading()
+            asyncio.get_running_loop().call_later(0.02, self.transport.pause_reading)
+
+        def connection_lost(self, exc):
+            ended.set_result(exc)
+
+    async def main():
+        nonlocal ended
+        loop = asyncio.get_running_loop()
+        ended = loop.create_future()
+        server = await loop.create_server(Server, HOST, 0, ssl=tls[0] if secure else None)
+        transport, protocol = await loop.create_connection(
+            Recorder, *server.sockets[0].getsockname(),
+            ssl=tls[1] if secure else None, server_hostname="localhost" if secure else None)
+        transport.write(b"x")
+        if size:
+            transport.pause_reading()
+            await asyncio.sleep(0.05)
+            transport.resume_reading()
+        assert await asyncio.wait_for(ended, 20) is None
+        await asyncio.wait_for(protocol.lost, 20)
+        assert len(protocol.data) == size
+        server.close()
+
+    ended = None
+    run(main(), backend)

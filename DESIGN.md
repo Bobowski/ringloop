@@ -233,6 +233,8 @@ thread runs it, the thread calling into it. That thread is the loop's
   nothing. On epoll a write of 16 KiB or more always tries this first,
   with `sendmsg` straight from the caller's memory; only what the socket did
   not take is copied.
+- **`write()` after `close()` sends nothing.** asyncio drops it too, but only
+  if the output buffer was empty at the `close()`.
 - **Output is copied, into pooled buffers.** A transport takes a buffer from
   a per-loop pool on its first write and gives it back when the send
   completes, so idle connections hold none. The copy is ~1 µs for 16 KiB.

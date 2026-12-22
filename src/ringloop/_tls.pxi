@@ -502,8 +502,8 @@ cdef class SSLTransport:
     def pause_reading(self):
         if self._core is not None and not owned(self._core):
             return self._core._claimed_call(SSLTransport.pause_reading, (self,))
-        if ll_load_int_relaxed(&self._app_paused):
-            return
+        if ll_load_int_relaxed(&self._app_paused) or ll_load_int_relaxed(&self._closing):
+            return  # closing: the peer's close_notify is still to be read
         ll_store_int_relaxed(&self._app_paused, 1)
         if self._raw is not None:
             self._raw.pause_reading()
