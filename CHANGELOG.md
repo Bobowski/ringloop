@@ -45,6 +45,9 @@ what the right behaviour is (`results/2026-12-22-audit/`).
 - epoll: `resume_writing()` could run outside the connection's context.
 - A signal handler ran in the context of the loop's first
   `add_signal_handler()` call instead of its own.
+- TLS: `pause_reading()` after `close()` kept the connection until the
+  shutdown timeout, and `connection_lost()` got a `TimeoutError`.
+- A child forked from a protocol callback could run a timer of its parent.
 - A `KeyboardInterrupt` in `eof_received()` left the connection open for good
   if the program ran the loop again (and epoll spinning).
 

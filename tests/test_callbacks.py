@@ -5,6 +5,7 @@ import contextvars
 import os
 import signal
 import socket
+import time
 
 import pytest
 
@@ -206,3 +207,34 @@ def test_pause_reading_after_close(backend, tls, secure, paused_before, size):  
 
     ended = None
     run(main(), backend)
+
+
+def test_nothing_scheduled_runs_in_a_forked_child(backend):
+    # The fork happens inside the I/O part of a turn, with a timer due.
+    ran = []
+    pids = []
+
+    class Protocol(Recorder):
+        def data_received(self, data):
+            loop.call_soon(ran.append, "call_soon")
+            time.sleep(0.03)
+            pids.append(os.fork())
+
+    ours, peer = tcp_pair()
+    ours.setblocking(False)
+    loop = ringloop.new_event_loop(backend=backend)
+    parent = os.getpid()
+    try:
+        loop.run_until_complete(loop.create_connection(Protocol, sock=ours))
+        peer.sendall(b"x")
+        loop.call_later(0.02, ran.append, "timer")
+        loop.call_later(0.05, loop.stop)
+        loop.run_forever()
+    finally:
+        if os.getpid() != parent:
+            os._exit(len(ran))
+    _, status = os.waitpid(pids[0], 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert ran == ["call_soon", "timer"]
+    peer.close()
+    loop.close()

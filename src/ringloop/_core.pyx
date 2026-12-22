@@ -4434,6 +4434,7 @@ cdef class LoopCore:
                 timeout = 0
 
         self._core._poll(timeout)
+        timers = self.timers  # a callback may have forked: the child has none
 
         if ll_load_int(&self.posted):
             # What another thread posted while the loop slept (that is what
