@@ -50,13 +50,17 @@ def rss():
         return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
 
 
+unexpected_errors = []
+
+
 def stats(loop):
     untrimmed = rss()
     gc.collect()
     if malloc_trim is not None:
         malloc_trim(0)
     return {"live": loop._core.live_count(), "fds": len(os.listdir("/proc/self/fd")), "rss": rss(),
-            "untrimmed": untrimmed, "backend": loop.backend, "tasks": len(asyncio.all_tasks(loop))}
+            "untrimmed": untrimmed, "backend": loop.backend, "tasks": len(asyncio.all_tasks(loop)),
+            "errors": unexpected_errors[:20]}
 
 
 class Chaos(asyncio.Protocol):
@@ -114,7 +118,18 @@ class Chaos(asyncio.Protocol):
 
 async def main():
     loop = asyncio.get_running_loop()
-    loop.set_exception_handler(lambda loop, context: None)  # resets are the point
+
+    def handle_exception(loop, context):
+        exc = context.get("exception")
+        msg = context.get("message", "")
+        if isinstance(exc, OSError):
+            return  # resets, broken pipes, TLS errors, and timeouts are expected
+        if "returning true from eof_received()" in msg:
+            return  # mode W intentionally keeps half-closed sockets
+        unexpected_errors.append(f"{msg}: {exc!r}" if exc is not None else msg)
+        loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handle_exception)
     servers = [await loop.create_server(Chaos, "127.0.0.1", args.port, backlog=1024)]
     if args.tls_port:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

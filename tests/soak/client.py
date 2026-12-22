@@ -141,6 +141,8 @@ async def main():
     # more in a round of 15 s.
     if samples[-1]["rss"] > max(s["rss"] for s in samples[:-1]) + (8 << 20):
         problems.append("memory kept growing")
+    for err in after.get("errors") or ():
+        problems.append(f"unexpected server exception: {err}")
     for p in problems[:20]:
         print("PROBLEM:", p)
     sys.exit(1 if problems else 0)

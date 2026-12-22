@@ -37,19 +37,67 @@ logger = logging.getLogger("asyncio")
 _DEBUG_STACK_DEPTH = 10
 _orphaned_wakeup_sockets = []  # see Loop._close_signal_socket
 
-# Every loop of the process, for the fork hook below.
-_loops = weakref.WeakSet()
+# Every loop of the process, for the fork hook below. Plain weakrefs (no
+# weakref callbacks) avoid GC mutating the container during fork().
+_loops: list[weakref.ref["Loop"]] = []
 _loops_lock = threading.Lock()
+_fork_locked: list["Loop"] = []
 
 
-def _after_fork_in_child():
+def _register_loop(loop: "Loop") -> None:
+    ref = weakref.ref(loop)
+    with _loops_lock:
+        if len(_loops) >= 64:
+            _loops[:] = [r for r in _loops if r() is not None]
+        _loops.append(ref)
+
+
+def _before_fork() -> None:
+    _loops_lock.acquire()
+    locked: list["Loop"] = []
+    try:
+        alive: list[weakref.ref["Loop"]] = []
+        for ref in _loops:
+            loop = ref()
+            if loop is not None:
+                alive.append(ref)
+                loop._lock_for_fork()
+                locked.append(loop)
+        _loops[:] = alive
+        _fork_locked[:] = locked
+    except BaseException:
+        for loop in reversed(locked):
+            loop._unlock_after_fork()
+        _fork_locked.clear()
+        _loops_lock.release()
+        raise
+
+
+def _after_fork_in_parent() -> None:
+    locked = list(_fork_locked)
+    _fork_locked.clear()
+    try:
+        for loop in reversed(locked):
+            loop._unlock_after_fork()
+    finally:
+        _loops_lock.release()
+
+
+def _after_fork_in_child() -> None:
     global _loops_lock
-    _loops_lock = threading.Lock()  # another thread may have held it at the fork
-    for loop in list(_loops):
-        loop._after_fork()
+    _loops_lock = threading.Lock()
+    locked = list(_fork_locked)
+    _fork_locked.clear()
+    _loops.clear()
+    for loop in locked:
+        loop._after_fork(lock_held=True)
 
 
-os.register_at_fork(after_in_child=_after_fork_in_child)
+os.register_at_fork(
+    before=_before_fork,
+    after_in_parent=_after_fork_in_parent,
+    after_in_child=_after_fork_in_child,
+)
 
 
 def _stop_when_done(fut):
@@ -178,10 +226,11 @@ class Server(asyncio.AbstractServer):
 
     @property
     def sockets(self):
-        if self._sockets is None:
+        sockets = self._sockets
+        if sockets is None:
             return ()
         # As asyncio: views that cannot close or read the listening sockets.
-        return tuple(TransportSocket(sock) for sock in self._sockets)
+        return tuple(TransportSocket(sock) for sock in sockets)
 
     def _start_serving(self):
         # Several steps on loop-owned state: all on the loop's thread, or none.
@@ -190,14 +239,23 @@ class Server(asyncio.AbstractServer):
     def _start_serving_owned(self):
         if self._serving:
             return
-        if self._sockets is None:
+        sockets = self._sockets
+        if sockets is None:
             raise RuntimeError(f"server {self!r} is closed")
-        self._serving = True
-        for sock in self._sockets:
+        for sock in sockets:
             sock.listen(self._backlog)
-            self._loop._core.listen(
-                self._protocol_factory, sock, self._ssl_context, self,
-                self._backlog, self._ssl_handshake_timeout, self._ssl_shutdown_timeout)
+        armed = []
+        try:
+            for sock in sockets:
+                self._loop._core.listen(
+                    self._protocol_factory, sock, self._ssl_context, self,
+                    self._backlog, self._ssl_handshake_timeout, self._ssl_shutdown_timeout)
+                armed.append(sock)
+        except BaseException:
+            for sock in armed:
+                self._loop._core.unlisten(sock)
+            raise
+        self._serving = True
 
     async def start_serving(self):
         self._start_serving()
@@ -248,7 +306,9 @@ class Server(asyncio.AbstractServer):
         if not path or path[0] in (0, "\x00"):
             return  # unnamed or abstract: nothing on disk
         try:
-            self._unix_paths[sock] = (path, os.stat(path).st_ino)
+            st = os.lstat(path)
+            if stat.S_ISSOCK(st.st_mode):
+                self._unix_paths[sock] = (path, st.st_dev, st.st_ino)
         except OSError:
             pass
 
@@ -256,10 +316,11 @@ class Server(asyncio.AbstractServer):
         entry = self._unix_paths.pop(sock, None)
         if entry is None:
             return
-        path, inode = entry
+        path, dev, inode = entry
         try:
             # Only if it is still our file: another server may have replaced it.
-            if os.stat(path).st_ino == inode:
+            st = os.lstat(path)
+            if stat.S_ISSOCK(st.st_mode) and st.st_dev == dev and st.st_ino == inode:
                 os.unlink(path)
         except FileNotFoundError:
             pass
@@ -288,12 +349,12 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         # As asyncio: `python -X dev` and PYTHONASYNCIODEBUG switch debug mode on.
         self._debug = sys.flags.dev_mode or (
             not sys.flags.ignore_environment and bool(os.environ.get("PYTHONASYNCIODEBUG")))
-        with _loops_lock:
-            _loops.add(self)
+        _register_loop(self)
         self._exception_handler = None
-        self._task_factory = None
         self._default_executor = None
         self._executor_shutdown_called = False
+        self._coroutine_origin_tracking_enabled = False
+        self._coroutine_origin_tracking_saved_depth = 0
         self._asyncgens = weakref.WeakSet()
         self._asyncgens_shutdown_called = False
         self._signal_handlers = {}
@@ -301,11 +362,19 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         self._signal_wsock = None
         self._signal_wakeup_set = False
 
-    def _after_fork(self):
+    def _after_fork(self, *, lock_held=False):
         """In a forked child (see Core._abandon): this loop is closed here.
         Its ring, epoll set and signal wake-up socket are the parent's."""
-        self._abandon_after_fork()
-        self._signal_handlers.clear()
+        self._abandon_after_fork(lock_held)
+        sigs = list(self._signal_handlers)
+        self._signal_handlers = {}
+        for sig in sigs:
+            try:
+                if signal.getsignal(sig) is _noop_signal_handler:
+                    handler = signal.default_int_handler if sig == signal.SIGINT else signal.SIG_DFL
+                    signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
         rsock, wsock = self._signal_rsock, self._signal_wsock
         self._signal_rsock = self._signal_wsock = None
         if self._signal_wakeup_set:
@@ -323,9 +392,26 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         return (f"<{type(self).__name__} running={self.is_running()} "
                 f"closed={self.is_closed()} debug={self.get_debug()}>")
 
-    def _check_closed(self):
-        if self.is_closed():
-            raise RuntimeError("Event loop is closed")
+    def _set_coroutine_origin_tracking(self, enabled):
+        if bool(enabled) == bool(self._coroutine_origin_tracking_enabled):
+            return
+        if enabled:
+            self._coroutine_origin_tracking_saved_depth = sys.get_coroutine_origin_tracking_depth()
+            sys.set_coroutine_origin_tracking_depth(_DEBUG_STACK_DEPTH)
+        else:
+            sys.set_coroutine_origin_tracking_depth(self._coroutine_origin_tracking_saved_depth)
+        self._coroutine_origin_tracking_enabled = bool(enabled)
+
+    def _sync_coroutine_origin_tracking(self):
+        self._set_coroutine_origin_tracking(self._debug)
+
+    def set_debug(self, enabled):
+        super().set_debug(enabled)
+        if self.is_running():
+            if self._core.on_owner_thread():
+                self._set_coroutine_origin_tracking(enabled)
+            else:
+                self.call_soon_threadsafe(self._sync_coroutine_origin_tracking)
 
     # -- running -------------------------------------------------------------
 
@@ -339,15 +425,13 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         sys.set_asyncgen_hooks(firstiter=self._asyncgen_firstiter,
                                finalizer=self._asyncgen_finalizer)
         # Debug mode: "coroutine ... was never awaited" says where it was created.
-        old_depth = sys.get_coroutine_origin_tracking_depth()
-        if self._debug:
-            sys.set_coroutine_origin_tracking_depth(_DEBUG_STACK_DEPTH)
+        self._set_coroutine_origin_tracking(self._debug)
         asyncio._set_running_loop(self)
         try:
             self._run_turns()
         finally:
             asyncio._set_running_loop(None)
-            sys.set_coroutine_origin_tracking_depth(old_depth)
+            self._set_coroutine_origin_tracking(False)
             sys.set_asyncgen_hooks(*old_hooks)
 
     def run_until_complete(self, future):
@@ -395,48 +479,13 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         self._close_core()
 
     def __del__(self, _warn=warnings.warn):
-        if not self.is_closed():
+        if self._core is not None and not self.is_closed():
             _warn(f"unclosed event loop {self!r}", ResourceWarning, source=self)
             try:
                 if not self.is_running():
                     self.close()
             except Exception:
                 pass
-
-    # -- futures and tasks ---------------------------------------------------
-
-    def create_future(self):
-        return asyncio.Future(loop=self)
-
-    def create_task(self, coro, **kwargs):
-        self._check_closed()
-        factory = self._task_factory
-        if factory is None:
-            return asyncio.Task(coro, loop=self, **kwargs)
-        if sys.version_info >= (3, 14):
-            return factory(self, coro, **kwargs)
-        # Before 3.14 asyncio hands a factory the context only, and names
-        # the task itself: factories are written for that.
-        name = kwargs.pop("name", None)
-        if kwargs.get("context") is None:
-            kwargs.pop("context", None)
-        task = factory(self, coro, **kwargs)
-        try:
-            if name is not None:
-                task.set_name(name)
-            return task
-        finally:
-            # An eager task may have failed inside the factory call: its
-            # traceback holds this frame, which must not hold the task.
-            del task
-
-    def set_task_factory(self, factory):
-        if factory is not None and not callable(factory):
-            raise TypeError("task factory must be a callable or None")
-        self._task_factory = factory
-
-    def get_task_factory(self):
-        return self._task_factory
 
     # -- exception handler ---------------------------------------------------
 
@@ -521,7 +570,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
     def _asyncgen_finalizer(self, agen):
         self._asyncgens.discard(agen)
         if not self.is_closed():
-            self.call_soon_threadsafe(self.create_task, agen.aclose())
+            coro = agen.aclose()
+            try:
+                self.call_soon_threadsafe(self.create_task, coro)
+            except RuntimeError:
+                coro.close()
 
     async def shutdown_asyncgens(self):
         self._asyncgens_shutdown_called = True
@@ -542,6 +595,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
 
     def run_in_executor(self, executor, func, *args):
         self._check_closed()
+        if self._debug:
+            if asyncio.iscoroutine(func) or inspect.iscoroutinefunction(func):
+                raise TypeError("coroutines cannot be used with run_in_executor()")
+            if not callable(func):
+                raise TypeError(f"a callable object was expected by run_in_executor(), got {func!r}")
         if executor is None:
             executor = self._default_executor
             if self._executor_shutdown_called:
@@ -566,11 +624,18 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         def work():
             try:
                 executor.shutdown(wait=True)
-                if not self.is_closed():
-                    self.call_soon_threadsafe(_set_result, future, None)
             except Exception as exc:
                 if not self.is_closed():
-                    self.call_soon_threadsafe(_set_exception, future, exc)
+                    try:
+                        self.call_soon_threadsafe(_set_exception, future, exc)
+                    except RuntimeError:
+                        pass
+            else:
+                if not self.is_closed():
+                    try:
+                        self.call_soon_threadsafe(_set_result, future, None)
+                    except RuntimeError:
+                        pass
 
         thread = threading.Thread(target=work)
         thread.start()
@@ -788,7 +853,13 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         def writable():
             if future.done():
                 return
-            err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            try:
+                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                future.set_exception(exc)
+                return
             if err:
                 future.set_exception(OSError(err, f"Connect call failed {address}"))
             else:
@@ -810,23 +881,6 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             handshake_timeout, shutdown_timeout)
         self._core.make_transport(sock, tls, None, extra, server)
         return tls
-
-    def _accepted_tls(self, conn, protocol_factory, sslcontext, server,
-                      handshake_timeout, shutdown_timeout):
-        """Called by the core for each connection accepted on a TLS listener."""
-        try:
-            conn.setblocking(False)
-            try:
-                peername = conn.getpeername()
-            except OSError:
-                peername = None
-            tls = SSLTransport(
-                self, protocol_factory(), sslcontext, None, True, None,
-                handshake_timeout, shutdown_timeout)
-        except BaseException:
-            conn.close()  # no transport owns it yet
-            raise
-        self._core.make_transport(conn, tls, None, {"peername": peername}, server)
 
     async def _transport_for(self, sock, protocol_factory, ssl, server_hostname,
                              handshake_timeout, shutdown_timeout, *, server_side=False):
@@ -887,9 +941,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         try:
             await waiter
         except BaseException:
-            transport.close()
             made.cancel()
             resume.cancel()
+            if not tls.is_closing():
+                tls._force_close(None)
+                transport.abort()
             raise
         finally:
             waiter = None  # the exception's traceback holds this frame: no cycle through the future
@@ -1130,9 +1186,13 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         server = Server(self, sockets, protocol_factory, ssl, backlog,
                         ssl_handshake_timeout, ssl_shutdown_timeout)
         if start_serving:
-            server._start_serving()
-            # One iteration, so the listeners are armed before returning.
-            await asyncio.sleep(0)
+            try:
+                server._start_serving()
+                # One iteration, so the listeners are armed before returning.
+                await asyncio.sleep(0)
+            except BaseException:
+                server.close()
+                raise
         return server
 
     async def create_unix_server(
@@ -1148,9 +1208,9 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             path = os.fspath(path)
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             # Remove a stale socket file left by an earlier run.
-            if path[0] not in (0, "\x00"):
+            if path and path[0] not in (0, "\x00"):
                 try:
-                    if stat.S_ISSOCK(os.stat(path).st_mode):
+                    if stat.S_ISSOCK(os.lstat(path).st_mode):
                         os.remove(path)
                 except FileNotFoundError:
                     pass
@@ -1171,14 +1231,22 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 raise ValueError("path was not specified, and no sock specified")
             if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM:
                 raise ValueError(f"A UNIX Domain Stream Socket was expected, got {sock!r}")
-        sock.setblocking(False)
+        try:
+            sock.setblocking(False)
+        except BaseException:
+            sock.close()
+            raise
         server = Server(self, [sock], protocol_factory, ssl, backlog,
                         ssl_handshake_timeout, ssl_shutdown_timeout)
         if cleanup_socket:
             server._remember_unix_path(sock)
         if start_serving:
-            server._start_serving()
-            await asyncio.sleep(0)
+            try:
+                server._start_serving()
+                await asyncio.sleep(0)
+            except BaseException:
+                server.close()
+                raise
         return server
 
 

@@ -118,7 +118,9 @@ def main():
         def __init__(self, selector=None):  # the suite passes selectors
             super().__init__()
 
-    asyncio.unix_events._UnixDefaultEventLoopPolicy._loop_factory = Loop
+    policy = getattr(asyncio.unix_events, "_UnixDefaultEventLoopPolicy", None)
+    if policy is not None:
+        policy._loop_factory = Loop
     asyncio.SelectorEventLoop = Loop
     asyncio.EventLoop = Loop
 

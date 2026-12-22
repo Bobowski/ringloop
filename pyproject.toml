@@ -48,7 +48,7 @@ test = [
 ]
 
 [build-system]
-requires = ["setuptools>=77", "Cython>=3.1,<4"]
+requires = ["setuptools>=77", "Cython>=3.1,<4; sys_platform == 'linux'"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
@@ -62,7 +62,7 @@ ringloop = ["py.typed", "*.pyi"]
 
 # The Cython and C sources go into the sdist (MANIFEST.in), not into wheels.
 [tool.setuptools.exclude-package-data]
-ringloop = ["*.pyx", "*.h", "*.c"]
+ringloop = ["*.pyx", "*.pxi", "*.h", "*.c"]
 
 # Wheels: `cibuildwheel` (.github/workflows/wheels.yml). The engine is
 # Linux-only; other systems install from the sdist, which builds no extension.

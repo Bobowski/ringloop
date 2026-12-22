@@ -43,13 +43,24 @@ def main():
         import resource
         soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
         print(f"RLIMIT_MEMLOCK = {'unlimited' if soft == resource.RLIM_INFINITY else f'{soft // 1024} KiB'}")
+        nofile, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        print(f"RLIMIT_NOFILE = {'unlimited' if nofile == resource.RLIM_INFINITY else nofile}")
     except (ImportError, OSError):
         pass
+    iowait = os.environ.get("RINGLOOP_IOWAIT")
+    if iowait:
+        print(f"RINGLOOP_IOWAIT={iowait}")
     loop = ringloop.new_event_loop()
     try:
         print(f"a new loop uses: {loop.backend}")
+        flags = loop._core._ring_flags()
+        if flags is not None:
+            features = flags[0]
+            no_iowait = bool(features & (1 << 16))
+            print(f"IORING_FEAT_NO_IOWAIT: {'yes' if no_iowait else 'no'}")
     finally:
         loop.close()
 
 
-main()
+if __name__ == "__main__":
+    main()

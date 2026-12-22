@@ -177,8 +177,8 @@ a pre-fork server) share the connections evenly on both backends. After
 - A half-closed connection that the protocol keeps open (`eof_received()`
   returned true) is closed, with `connection_lost`, when its other half ends
   or the peer resets it. asyncio notices at the next write.
-- `resume_writing()` is called when the write buffer is empty, not at the
-  low-water mark (as uvloop does it).
+- `resume_writing()` is called when buffered output drops to or below the
+  low-water mark.
 - `add_reader` / `add_writer` refuse a descriptor that a transport or server
   of the same loop owns.
 

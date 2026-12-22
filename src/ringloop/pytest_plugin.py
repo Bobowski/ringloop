@@ -11,7 +11,12 @@ import asyncio
 
 import ringloop
 
-ringloop.install()
+try:
+    ringloop.install()
+except RuntimeError:
+    # Python 3.16+ removes event loop policies: point asyncio.EventLoop at Loop.
+    if ringloop.NATIVE:
+        asyncio.EventLoop = ringloop.Loop
 
 
 def pytest_report_header(config):
@@ -19,6 +24,8 @@ def pytest_report_header(config):
         return "event loop: asyncio (ringloop has no engine for this system)"
     loop = asyncio.new_event_loop()
     try:
-        return f"event loop: {type(loop).__module__}.{type(loop).__name__} ({loop.backend})"
+        backend = getattr(loop, "backend", None)
+        suffix = f" ({backend})" if backend else ""
+        return f"event loop: {type(loop).__module__}.{type(loop).__name__}{suffix}"
     finally:
         loop.close()
