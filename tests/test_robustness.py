@@ -190,6 +190,81 @@ def test_an_idle_ring_is_not_counted_as_io_wait():
     assert ticks - others < 0.3 * seconds * hz, f"{ticks} iowait ticks (epoll loop: {others})"
 
 
+def test_a_turn_without_news_makes_no_system_call():
+    _uring_or_skip()
+
+    async def main():
+        core = asyncio.get_running_loop()._core
+        server = await asyncio.start_server(lambda r, w: None, HOST, 0)
+        await asyncio.sleep(0.05)  # the accept is queued, the core's epoll set is watched
+        await asyncio.sleep(0)
+        turns, enters = core.turns, core._ring_enters()
+        for _ in range(1000):
+            await asyncio.sleep(0)
+        turns, enters = core.turns - turns, core._ring_enters() - enters
+        server.close()
+        return turns, enters
+
+    turns, enters = ringloop.run(main(), backend="uring")
+    assert turns >= 1000
+    assert enters < 50  # not 0: another thread or a late event may add a few
+
+
+def test_a_loop_that_never_sleeps_sees_everything(backend):
+    # A callback that schedules itself again: no turn waits, and under
+    # io_uring most turns do not enter the kernel. Connections, input, output,
+    # ends, add_reader, timers and other threads must be noticed all the same.
+    async def main():
+        loop = asyncio.get_running_loop()
+        spinning = True
+
+        def spin():
+            if spinning:
+                loop.call_soon(spin)
+
+        async def echo(reader, writer):
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+            writer.close()
+
+        def client(port):  # on a thread: only the kernel tells the loop about it
+            with socket.create_connection((HOST, port), 10) as sock:
+                for size in (1, 100, 300_000):
+                    sock.sendall(b"x" * size)
+                    left = size
+                    while left:
+                        left -= len(sock.recv(65536))
+                sock.shutdown(socket.SHUT_WR)
+                return sock.recv(1)
+
+        server = await asyncio.start_server(echo, HOST, 0)
+        port = server.sockets[0].getsockname()[1]
+        rsock, wsock = socket.socketpair()
+        rsock.setblocking(False)
+        readable, posted = loop.create_future(), loop.create_future()
+        loop.add_reader(rsock, lambda: readable.done() or readable.set_result(rsock.recv(9)))
+        spin()
+        try:
+            async with asyncio.timeout(20):
+                for _ in range(3):
+                    ends = await asyncio.gather(*(asyncio.to_thread(client, port) for _ in range(4)))
+                    assert ends == [b""] * 4
+                threading.Timer(0.02, wsock.send, (b"now",)).start()
+                assert await readable == b"now"
+                threading.Timer(0.02, loop.call_soon_threadsafe, (posted.set_result, 1)).start()
+                assert await posted == 1
+                await asyncio.sleep(0.01)
+        finally:
+            spinning = False
+            loop.remove_reader(rsock)
+            rsock.close()
+            wsock.close()
+            server.close()
+
+    run(main(), backend)
+
+
 def test_more_requests_than_the_submission_queue_holds(backend):
     if backend != "uring":
         pytest.skip("io_uring only")

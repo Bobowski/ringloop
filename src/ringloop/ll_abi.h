@@ -109,10 +109,15 @@ struct ll_timespec {            /* struct __kernel_timespec */
 #define LL_SETUP_CQSIZE (1U << 3)           /* 5.5 */
 #define LL_SETUP_CLAMP (1U << 4)            /* 5.6 */
 #define LL_SETUP_SUBMIT_ALL (1U << 7)       /* 5.18 */
+#define LL_SETUP_TASKRUN_FLAG (1U << 9)     /* 5.19 */
 #define LL_SETUP_SINGLE_ISSUER (1U << 12)   /* 6.0 */
 #define LL_SETUP_DEFER_TASKRUN (1U << 13)   /* 6.1 */
 #define LL_FEAT_SINGLE_MMAP (1U << 0)
 #define LL_FEAT_NO_IOWAIT (1U << 17)       /* 6.15 */
+
+/* Bits the kernel sets in the flags word of the submission ring */
+#define LL_SQ_CQ_OVERFLOW (1U << 1)         /* 5.8 */
+#define LL_SQ_TASKRUN (1U << 2)             /* 5.19 */
 
 /* io_uring_enter flags */
 #define LL_ENTER_GETEVENTS (1U << 0)

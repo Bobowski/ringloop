@@ -239,6 +239,15 @@ thread runs it, the thread calling into it. That thread is the loop's
   `resume_writing()` writes must not land between them.
 - **`write()` after `close()` sends nothing.** asyncio drops it too, but only
   if the output buffer was empty at the `close()`.
+- **A turn that only runs callbacks makes no system call** (io_uring). While
+  callbacks are ready the loop does not sleep, but it looks for input on every
+  turn, as asyncio does. The kernel says in the ring's shared flags whether
+  that look would find anything (`IORING_SQ_TASKRUN`, asked for with
+  `IORING_SETUP_TASKRUN_FLAG`; completions held back by a full queue have a
+  flag of their own), so without news and without a request to submit there is
+  no `io_uring_enter`. A task that awaits a few futures before it answers saves
+  one call for each. The turn that sleeps always enters. epoll has no such
+  flag: there each turn asks with `epoll_wait`.
 - **Output is copied, into pooled buffers.** A transport takes a buffer from
   a per-loop pool on its first write and gives it back when the send
   completes, so idle connections hold none. The copy is ~1 µs for 16 KiB.

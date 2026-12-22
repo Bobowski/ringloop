@@ -5,7 +5,8 @@
 `Core`. `Core.poll()` is one I/O turn:
 
 1. flush every transport that buffered output since the last turn,
-2. one `io_uring_enter` (submit + wait), or one `epoll_wait`,
+2. one `io_uring_enter` (submit + wait; none if callbacks are ready, nothing is
+   queued and the kernel has no news), or one `epoll_wait`,
 3. run the completions: accepted sockets, received bytes, finished sends.
 
 `add_reader` / `add_writer` registrations and the wake-up eventfd live in an
@@ -253,6 +254,7 @@ cdef extern from "ll_uring.h" nogil:
         unsigned buf_size
         unsigned spill_n
         unsigned long spilled
+        unsigned long enters
         unsigned test_fail_submits
         int broken
     int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsigned buf_size)
@@ -2767,6 +2769,10 @@ cdef class Core:
         if not self.uring or self.ring.fd < 0:
             return None
         return self.ring.features, self.ring.seen_wait_flags, self.ring.seen_nowait_flags
+
+    def _ring_enters(self):
+        """Tests: how many io_uring_enter calls the ring has made."""
+        return self.ring.enters
 
     cdef inline void _submit_now(self) noexcept:
         """Hand queued requests to the kernel without waiting for the turn
