@@ -1,8 +1,10 @@
 """Edge cases: signals, threads, queue overflow, API misuse, cleanup."""
 
 import asyncio
+import errno
 import gc
 import os
+import resource
 import socket
 import ssl
 import subprocess
@@ -1113,5 +1115,77 @@ def test_writelines_rollback_after_a_partial_send_from_the_same_buffer(backend):
             t.close()
         server.close()
         server2.close()
+
+    run(main(), backend)
+
+
+def test_connections_that_arrive_together_are_accepted_together(backend):
+    # A turn can be long: a connection must not wait one turn for each of
+    # those before it.
+    async def main():
+        server, port = await serve(Recorder)
+        core = asyncio.get_running_loop()._core
+        await asyncio.sleep(0.01)
+        socks = [socket.create_connection((HOST, port)) for _ in range(20)]
+        turns = core.turns  # under io_uring: one to submit, one connection, the rest
+        while len(server._clients) < 20:
+            await asyncio.sleep(0)
+        assert core.turns - turns <= 3
+        for sock in socks:
+            sock.close()
+        server.close()
+
+    run(main(), backend)
+
+
+def test_server_closed_by_the_first_of_many_connections(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        made = []
+
+        class Last(Recorder):
+            def connection_made(self, transport):
+                super().connection_made(transport)
+                made.append(transport)
+                server.close()
+
+        server, port = await serve(Last)
+        socks = [socket.create_connection((HOST, port)) for _ in range(5)]
+        await asyncio.sleep(0.05)
+        assert len(made) == 1
+        made[0].abort()
+        await asyncio.sleep(0.02)
+        assert loop._core.live_count() == 0
+        for sock in socks:
+            sock.close()
+
+    run(main(), backend)
+
+
+def test_out_of_descriptors_among_many_connections(backend):
+    # The accept that fails is one of a run: accepting stops for a second,
+    # with one report, and then goes on with the connections that wait.
+    async def main():
+        loop = asyncio.get_running_loop()
+        reports = []
+        loop.set_exception_handler(lambda loop, context: reports.append(context))
+        server, port = await serve(Recorder)
+        socks = [socket.create_connection((HOST, port)) for _ in range(20)]
+        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(s.fileno() for s in socks) + 6, limits[1]))
+        try:
+            await asyncio.sleep(0.5)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+        assert [context["exception"].errno for context in reports] == [errno.EMFILE]
+        early = len(server._clients)
+        assert 0 < early < 20
+        await asyncio.sleep(0.2)
+        assert len(server._clients) == early  # still backing off
+        await asyncio.sleep(0.6)
+        assert len(server._clients) == 20 and len(reports) == 1
+        for sock in socks:
+            sock.close()
+        server.close()
 
     run(main(), backend)

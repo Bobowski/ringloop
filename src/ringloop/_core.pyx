@@ -2028,6 +2028,7 @@ cdef class Listener:
     cdef bint fd_held           # closed, but the descriptor is ours to close later
     cdef sockaddr_storage peer  # filled in by the accept in progress (one at a time)
     cdef socklen_t peer_len
+    cdef unsigned long last_turn  # uring: Core.turns when an accept last completed
 
     def __init__(self, *args, **kwargs):
         raise TypeError("ringloop listeners are created by the event loop")
@@ -2089,6 +2090,7 @@ cdef class Listener:
 
     cdef _on_accept_cqe(self, int res, unsigned flags):
         cdef bint more = (flags & LL_CQE_F_MORE) != 0
+        cdef bint in_a_row
         if not more:
             self.armed = False
         try:
@@ -2096,7 +2098,14 @@ cdef class Listener:
                 if self.closed:
                     c_close(res)
                 else:
+                    in_a_row = self.core.turns - self.last_turn <= 1
+                    self.last_turn = self.core.turns
                     self.core._accepted(self, res)
+                    if in_a_row and not self.closed and not self.core.closed:
+                        # Connections come faster than turns: take all that
+                        # wait. Before the next accept is queued, which uses
+                        # `peer` too.
+                        self._accept_waiting(1)
             else:
                 self._accept_error(-res)
         finally:
@@ -2109,6 +2118,11 @@ cdef class Listener:
                 self._arm()  # unless backing off (paused)
 
     cdef _on_epoll(self):
+        self._accept_waiting(0)
+
+    cdef _accept_waiting(self, int taken):
+        """Accept the connections that wait, `taken` of which this turn already
+        has: a turn can be long, and each of them would wait for its own."""
         cdef int i, fd, err, limit
         cdef pollfd more
         if self.backlog <= 0:
@@ -2117,7 +2131,7 @@ cdef class Listener:
             limit = ACCEPT_BATCH_MAX
         else:
             limit = self.backlog
-        for i in range(limit):
+        for i in range(taken, limit):
             if i == 1:
                 # Mostly one connection waits. Ask before the second accept4():
                 # on an empty queue it costs three times as much, because the

@@ -249,6 +249,12 @@ thread runs it, the thread calling into it. That thread is the loop's
   while it is busy and the others idle. A one-shot accept that is queued
   again after each connection goes to the back of that queue, and the
   kernel deals the connections round. It costs one request per connection.
+  When accepts complete in two turns in a row, the connections that still
+  wait are taken at once with `accept4()`: each would otherwise wait for a turn
+  of its own. The epoll backend looks for more after every accept. Here that
+  look would be a system call more (3 % of a short connection) for nearly
+  every connection that comes alone; there it replaces an `accept4()` that
+  fails.
 - **Bulk input leaves the multishot recv.** Under io_uring, one enter can
   hand over all 256 receive buffers of a stream: 4 MiB that have left the
   cache by the time they are copied into the protocol's buffer, and that pile
