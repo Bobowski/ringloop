@@ -165,9 +165,9 @@ a pre-fork server) share the connections evenly on both backends. After
   `call_soon` can therefore run after input that arrived later. `await
   loop.create_connection()` still returns before the first
   `data_received()`.
-- Transport methods other than `close()` and `abort()` raise `RuntimeError`
-  when they are called from a thread that is not the loop's while the loop
-  runs. asyncio does not check (and corrupts its state in silence). Use
+- Transport methods that change something, other than `close()` and `abort()`,
+  raise `RuntimeError` when they are called from a thread that is not the
+  loop's while the loop runs. asyncio does not check (and corrupts its state in silence). Use
   `loop.call_soon_threadsafe(transport.write, data)`.
 - `Handle.cancel()` from another thread does not wait for a callback that is
   already running.
@@ -184,8 +184,10 @@ a pre-fork server) share the connections evenly on both backends. After
   one when the transport closes (asyncio and uvloop close without a word).
 - `write_eof()` while `loop.sendfile()` runs raises `RuntimeError` (asyncio
   cuts the file short).
-- `add_reader` / `add_writer` and `create_server(sock=...)` refuse a descriptor
-  that a transport or server of the same loop owns.
+- `create_server(sock=...)` refuses a socket that a transport or server of the
+  same loop uses. `add_reader` / `add_writer` refuse the sockets of servers and
+  stream transports, but not that of a datagram endpoint: a callback set there
+  takes the place of the endpoint's own.
 - A socket passed as `sock=` stays open until its transport or server is
   closed, also if the program closes the socket object (as under uvloop).
   Under asyncio the connection then fails with `EBADF`.
@@ -202,8 +204,9 @@ a pre-fork server) share the connections evenly on both backends. After
   the kernel counts a thread waiting in io_uring with requests outstanding
   as waiting for I/O. The CPU is idle. From 6.15 the loop tells the kernel
   not to count it (`RINGLOOP_IOWAIT=1` keeps the accounting).
-- A loop creates its ring when it opens its first socket. A program that
-  only runs timers, tasks or subprocesses never creates one.
+- A loop creates its ring when it opens its first TCP or Unix stream transport
+  or server. A program that only runs timers, tasks, subprocesses or UDP never
+  creates one.
 
 ## Development
 

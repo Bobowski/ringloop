@@ -1,5 +1,5 @@
 """Arguments and states at the edge of the interface, where asyncio refuses
-something or answers in a certain way. Each of these differed in 1.1.0."""
+something or answers in a certain way. 1.1.0 did not."""
 
 import asyncio
 import os
