@@ -145,3 +145,66 @@ def test_a_race_that_ends_without_an_oserror(backend, all_errors):
                 Recorder, HOST, 70000, happy_eyeballs_delay=0.1, all_errors=all_errors)
 
     run(main(), backend)
+
+
+# -- subprocesses ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pidfd", [True, False])
+def test_an_exit_status_somebody_else_took_is_no_success(backend, monkeypatch, pidfd):
+    if not pidfd:
+        def refuse(*args):
+            raise OSError(24, "Too many open files")
+        monkeypatch.setattr(os, "pidfd_open", refuse)
+
+    async def main():
+        old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # the kernel reaps children itself
+        try:
+            for command in ("exit 3", "sleep 0.1; exit 3"):
+                process = await asyncio.create_subprocess_shell(command)
+                assert await asyncio.wait_for(process.wait(), 10) == 255
+        finally:
+            signal.signal(signal.SIGCHLD, old)
+        process = await asyncio.create_subprocess_shell("exit 3")
+        assert await asyncio.wait_for(process.wait(), 10) == 3
+
+    run(main(), backend)
+
+
+def test_signals_to_a_child_that_has_exited(backend):
+    """Nothing happens while a grandchild holds a pipe; ProcessLookupError after
+    connection_lost()."""
+    program = ("import os, sys\n"
+               "if os.fork() == 0:\n"
+               "    sys.stdin.read()\n"
+               "    os._exit(0)\n"
+               "os._exit(7)\n")
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        exited, lost = loop.create_future(), loop.create_future()
+
+        class Protocol(asyncio.SubprocessProtocol):
+            def process_exited(self):
+                exited.set_result(None)
+
+            def connection_lost(self, exc):
+                lost.set_result(None)
+
+        transport, _ = await loop.subprocess_exec(Protocol, sys.executable, "-c", program, stderr=subprocess.DEVNULL)
+        await asyncio.wait_for(exited, 20)
+        assert transport.get_returncode() == 7 and not lost.done()
+        for send in (transport.kill, transport.terminate, lambda: transport.send_signal(0)):
+            send()
+        transport.get_pipe_transport(0).close()
+        await asyncio.wait_for(lost, 20)
+        for send in (transport.kill, transport.terminate, lambda: transport.send_signal(0)):
+            with pytest.raises(ProcessLookupError):
+                send()
+        process = await asyncio.create_subprocess_exec("/bin/sleep", "30")
+        process.kill()
+        assert await asyncio.wait_for(process.wait(), 10) == -signal.SIGKILL
+        with pytest.raises(ProcessLookupError):
+            process.kill()
+
+    run(main(), backend)
