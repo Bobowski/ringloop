@@ -3318,7 +3318,9 @@ cdef class Core:
             PyContext_Enter(ctx)
             try:
                 protocol = l.factory()
-                if self.closed:  # the factory forked, and this is the child
+                if self.closed or l.closed:
+                    # The factory forked, and this is the child; or it closed
+                    # the server: the connection goes, as under asyncio.
                     c_close(fd)
                     return
                 if l.sslcontext is not None:

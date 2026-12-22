@@ -102,6 +102,10 @@ what the right behaviour is (`results/2026-12-22-audit/`).
   Future completed"; `asyncio.run()` then left out a part of its cleanup.
 - `create_connection(happy_eyeballs_delay=...)` raised an `IndexError` when no
   attempt ended in an `OSError` (a port above 65535); it is a `TimeoutError`.
+- A server that was closed while a connection was being accepted (in the
+  protocol factory) still set it up; it is dropped, as in Python 3.14.11.
+- TLS: a transport kept after its connection has ended no longer keeps the
+  `SSLContext`; `get_extra_info("ssl_object")` is then `None`.
 - A `KeyboardInterrupt` in `eof_received()` left the connection open for good
   if the program ran the loop again (and epoll spinning).
 

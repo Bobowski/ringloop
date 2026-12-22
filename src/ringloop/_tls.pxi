@@ -205,7 +205,7 @@ cdef class SSLTransport:
         return False
 
     def connection_lost(self, exc):
-        cdef object waiter, app
+        cdef object waiter, app, sslobj, context
         self._state = _TLS_CLOSED
         ll_store_int_relaxed(&self._closing, 1)
         self._cancel_timer()
@@ -231,6 +231,12 @@ cdef class SSLTransport:
                 self._app_get_buffer = None
                 self._app_buffer_updated = None
                 self._app_data_received = None
+                # A program that keeps the transport must not keep the
+                # SSLContext with it.
+                sslobj, self._sslobj = self._sslobj, None
+                self._extra.pop("ssl_object", None)
+                context = self._extra.pop("sslcontext", None)
+            sslobj = context = None  # freed here, outside the lock
 
     @property
     def _protocol_paused(self):
@@ -343,7 +349,7 @@ cdef class SSLTransport:
                 waiter.set_result(None)
             self._loop.call_soon(self._after_handshake_resume)
             return
-        if (self._incoming.pending or self._sslobj.pending()) and self._state == _TLS_OPEN:
+        if self._state == _TLS_OPEN and (self._incoming.pending or self._sslobj.pending()):
             self._read_app()
 
     def _after_handshake_resume(self):

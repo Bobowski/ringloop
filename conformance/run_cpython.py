@@ -14,7 +14,8 @@ loop; `conformance/cpython_skips.txt` lists each with its reason.
 
 A line of that file is `pattern: reason`; the pattern is matched (fnmatch)
 against `module.Class.test_name`. `[3.15] pattern: reason` applies to that
-CPython version only.
+CPython version only; `? pattern: reason` names a test that not every patch
+release has.
 
 The exit status is 0 when every test that is not listed passed and (in a
 full run) every entry of the list matched a test.
@@ -44,8 +45,10 @@ MODULES = [
 
 
 def read_skips(path):
+    """{pattern: reason}, and the patterns that need not match a test."""
     running = "{}.{}".format(*sys.version_info)
     skips = {}
+    optional = set()
     with open(path) as f:
         for line in f:
             line = line.split("#", 1)[0].strip()
@@ -56,8 +59,12 @@ def read_skips(path):
                 if version != running:
                     continue
             pattern, _, reason = line.partition(":")
-            skips[pattern.strip()] = reason.strip()
-    return skips
+            pattern = pattern.strip()
+            if pattern.startswith("?"):
+                pattern = pattern[1:].strip()
+                optional.add(pattern)
+            skips[pattern] = reason.strip()
+    return skips, optional
 
 
 def apply_skips(suite, skips, used):
@@ -118,7 +125,7 @@ def main():
     asyncio.EventLoop = Loop
 
     here = os.path.dirname(os.path.abspath(__file__))
-    skips = read_skips(os.path.join(here, "cpython_skips.txt"))
+    skips, optional = read_skips(os.path.join(here, "cpython_skips.txt"))
     used = set()
     loader = unittest.TestLoader()
     if args.k:
@@ -138,9 +145,10 @@ def main():
     result = unittest.TextTestRunner(
         verbosity=2 if args.v else 1, failfast=args.failfast, resultclass=Result).run(suite)
     if not args.modules and not args.k:
-        for key in sorted(set(skips) - used):
+        stale = sorted(set(skips) - used - optional)
+        for key in stale:
             print(f"stale entry in cpython_skips.txt: {key}")
-        if set(skips) - used:
+        if stale:
             sys.exit(1)
     sys.exit(0 if result.wasSuccessful() else 1)
 

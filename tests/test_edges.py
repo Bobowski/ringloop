@@ -2,12 +2,14 @@
 something or answers in a certain way. 1.1.0 did not."""
 
 import asyncio
+import gc
 import os
 import signal
 import socket
 import ssl
 import subprocess
 import sys
+import weakref
 
 import pytest
 
@@ -259,3 +261,71 @@ def test_a_run_that_ends_as_its_future_completes_does_not_stop_the_next(backend,
         assert loop.run_until_complete(later()) == 2
     finally:
         loop.close()
+
+
+# -- what Python 3.14.11 changed in asyncio --------------------------------------
+
+
+@pytest.mark.parametrize("secure", [False, True], ids=["tcp", "tls"])
+def test_a_server_closed_by_the_factory_drops_the_connection(backend, tls, secure):  # noqa: F811
+    async def main():
+        loop = asyncio.get_running_loop()
+        problems = []
+        loop.set_exception_handler(lambda loop, context: problems.append(context))
+        made = []
+
+        def factory():
+            server.close()
+            protocol = Recorder()
+            made.append(protocol)
+            return protocol
+
+        server = await loop.create_server(factory, HOST, 0, ssl=tls[0] if secure else None)
+        with socket.socket() as sock:
+            sock.setblocking(False)
+            await loop.sock_connect(sock, server.sockets[0].getsockname())
+            assert await asyncio.wait_for(loop.sock_recv(sock, 1), 10) == b""
+        await asyncio.wait_for(server.wait_closed(), 10)
+        assert [protocol.events for protocol in made] == [[]]
+        assert not problems
+        assert loop._core.live_count() == 0
+
+    run(main(), backend)
+
+
+def test_a_transport_that_has_ended_does_not_keep_the_ssl_context(backend, tls):  # noqa: F811
+    async def main():
+        loop = asyncio.get_running_loop()
+        server = await loop.create_server(Recorder, HOST, 0, ssl=tls[0])
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+
+        class Client(Recorder):
+            seen = None
+
+            def connection_lost(self, exc):
+                self.seen = transport.get_extra_info("ssl_object")  # still there
+                super().connection_lost(exc)
+
+        transport, protocol = await loop.create_connection(
+            Client, *server.sockets[0].getsockname(), ssl=context)
+        assert transport.get_extra_info("sslcontext") is context
+        transport.write(b"x")
+        transport.close()
+        while protocol.seen is None:
+            await asyncio.sleep(0.01)
+        await settle()
+        protocol.seen = None
+        assert transport.get_extra_info("ssl_object") is None
+        assert transport.get_extra_info("sslcontext") is None
+        assert transport.get_extra_info("cipher")
+        transport.write(b"x")  # nothing happens
+        transport.close()
+        transport.abort()
+        context = weakref.ref(context)
+        gc.collect()
+        assert context() is None
+        server.close()
+
+    run(main(), backend)

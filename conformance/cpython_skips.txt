@@ -1,6 +1,7 @@
 # Tests of CPython's asyncio suite that do not apply to ringloop.
 # pattern: reason        (fnmatch against module.Class.test_name)
 # [3.15] pattern: reason           (that CPython version only)
+# ? pattern: reason                (not every patch release has the test)
 
 # -- asyncio's handle lock ----------------------------------------------------
 # asyncio's private _ThreadSafeHandle holds a lock while its callback runs, so
@@ -42,6 +43,13 @@ test_ssl.TestSSL.test_remote_shutdown_receives_trailing_data_on_slow_socket: cal
 # that nothing arrives. It fails only when that assertion runs before the client
 # is done, so now and then.
 test_ssl.TestSSL.test_shutdown_timeout_handler_not_set: asserts that no close_notify is sent
+
+# -- close() reads what the peer still sends ---------------------------------------
+# The test's server closes in the middle of a sendfile() over TLS. asyncio's
+# server resets the connection when more data comes, and the sender hears of it.
+# A ringloop server reads and drops the rest until the peer has closed too, so
+# the sender finishes. (Against a peer that resets, sendfile() raises.)
+? test_sendfile.*.test_sendfile_ssl_close_peer_in_the_middle_closes_transport: expects the server to reset the connection
 
 # -- one CPython version, not all -----------------------------------------------
 [3.15] test_server_context.AsyncioEventLoopSSLTests.test_gh140947: reads the private transport._ssl_protocol
