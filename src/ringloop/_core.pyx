@@ -1395,6 +1395,15 @@ cdef class Transport:
             if n > 0 and not self.lost_scheduled and self.proto_paused and self._buffered() <= self.low:
                 self._drained()
 
+    cdef _flush_in_context(self):
+        """_flush() outside a completion or an event of this connection."""
+        cdef object ctx = self.ctx
+        PyContext_Enter(ctx)
+        try:
+            self._flush()
+        finally:
+            PyContext_Exit(ctx)
+
     @cython.final
     cdef inline void _queue_send(self) noexcept:
         """uring: queue a send of what `cur` holds."""
@@ -3256,7 +3265,10 @@ cdef class Core:
             while i < n:
                 t = <Transport>(<PyListObject *>dirty).ob_item[i]
                 i += 1
-                t._flush()
+                if t.proto_paused and not self.uring:
+                    t._flush_in_context()  # this may call resume_writing()
+                else:
+                    t._flush()
         finally:
             self.send_now = False
             if i < n:
