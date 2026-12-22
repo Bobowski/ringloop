@@ -177,7 +177,6 @@ cdef extern from "<netinet/tcp.h>" nogil:
 cdef extern from "<unistd.h>" nogil:
     int usleep(unsigned int usec)
     int c_close "close"(int fd)
-    ssize_t c_read "read"(int fd, void *buf, size_t n)
     ssize_t c_write "write"(int fd, const void *buf, size_t n)
 
 cdef extern from "<sys/eventfd.h>" nogil:
@@ -217,6 +216,7 @@ cdef extern from "<sys/epoll.h>" nogil:
         EPOLL_CTL_DEL
         EPOLL_CLOEXEC
         EPOLLIN
+        EPOLLET
         EPOLLOUT
         EPOLLERR
         EPOLLHUP
@@ -2468,7 +2468,9 @@ cdef class Core:
         if self.wakefd < 0:
             raise os_error(errno)
         self.wake_tag = epoll_tag(self.wakefd, 0, False)
-        ev.events = EPOLLIN
+        # Edge-triggered: each write wakes the loop once, and nobody has to
+        # read the counter back.
+        ev.events = EPOLLIN | EPOLLET
         ev.data.u64 = self.wake_tag
         if epoll_ctl(self.epfd, EPOLL_CTL_ADD, self.wakefd, &ev) < 0:
             raise os_error(errno)
@@ -3332,7 +3334,7 @@ cdef class Core:
         here; reader/writer callbacks go onto the loop's ready queue."""
         cdef int n, i, fd
         cdef uint32_t ev, gen
-        cdef uint64_t ev_u64, drained
+        cdef uint64_t ev_u64
         cdef bint is_watch
         cdef object obj
         cdef tuple high_entry
@@ -3367,9 +3369,7 @@ cdef class Core:
                 ev_u64 = self.events[i].data.u64
                 ev = self.events[i].events
                 if ev_u64 == self.wake_tag:
-                    if c_read(self.wakefd, &drained, sizeof(drained)) < 0:
-                        pass  # already drained
-                    continue
+                    continue  # it only had to end the wait
                 fd = <int>(ev_u64 & 0x7FFFFFFF)
                 is_watch = ((ev_u64 >> 31) & 1) != 0
                 gen = <uint32_t>(ev_u64 >> 32)

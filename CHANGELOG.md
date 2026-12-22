@@ -53,6 +53,10 @@ Speed:
 - epoll: writes of 16 KiB and more go out from the caller's memory, and a
   `BufferedProtocol` with a large buffer is read into directly.
 - Closing and opening connections costs about 10 % fewer instructions.
+- Opening a connection (`create_connection()`) costs 15 % fewer instructions.
+- Waking the loop from another thread takes one system call less.
+- epoll: accepting a single connection takes a `poll()` instead of a failed
+  `accept4()`, about 5 % of a short connection's CPU time.
 - UDP: a datagram there and back costs a third of the instructions and two
   thirds of the CPU time; that is now less than under uvloop.
 
