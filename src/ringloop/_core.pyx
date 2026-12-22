@@ -1822,8 +1822,10 @@ cdef class Transport:
         ll_store_int_relaxed(&self.closing, 1)
         if self._buffered() == 0:
             self._schedule_lost(None)  # which cancels what is outstanding
-        else:
+        elif self.core.uring or self.pollout:
             self._stop_reading()       # no more input while the output drains
+        # else (epoll) the flush at the end of this turn sends the output, and
+        # if the socket does not take all of it, asks for "writable" only.
 
     def abort(self):
         if not owned(self.core):

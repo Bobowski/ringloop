@@ -284,6 +284,71 @@ def test_a_wake_up_that_came_while_the_loop_was_busy_loses_no_later_one(backend)
     ringloop.run(main(), backend=backend)
 
 
+@pytest.mark.parametrize("size", [100, 8_000_000])
+def test_close_after_write_while_the_peer_keeps_sending(backend, size):
+    # close() leaves the reading side registered until the flush (epoll): no
+    # input may reach the protocol after it, the loop must not spin on the
+    # input that waits, and the whole output arrives.
+    async def main():
+        loop = asyncio.get_running_loop()
+        after_close = []
+
+        class Answer(asyncio.Protocol):
+            closed = False
+
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def data_received(self, data):
+                if self.closed:
+                    after_close.append(len(data))
+                    return
+                self.closed = True
+                self.transport.write(b"y" * size)
+                self.transport.close()
+
+        server = await loop.create_server(Answer, HOST, 0)
+        sock = socket.create_connection(server.sockets[0].getsockname())
+        try:
+            sock.sendall(b"first")
+            sock.setblocking(False)
+            turns = loop._core.turns
+            for _ in range(20):
+                try:
+                    sock.send(b"more")
+                except OSError:
+                    break  # the server has closed: its answer is still to be read
+                await asyncio.sleep(0.005)
+            turns = loop._core.turns - turns
+            got = 0
+            sock.setblocking(True)
+            sock.settimeout(10)
+
+            def drain():
+                nonlocal got
+                try:
+                    while data := sock.recv(1 << 20):
+                        got += len(data)
+                except ConnectionResetError:
+                    pass  # unread input at the close: a reset, after the answer or in its place
+
+            await asyncio.to_thread(drain)
+        finally:
+            sock.close()
+            server.close()
+        assert not after_close
+        assert turns < 300
+        return got
+
+    got = run(main(), backend)
+    if size > 1_000_000:
+        # The peer sent on while the answer was on its way: what was not read
+        # at the close resets the connection, as under asyncio.
+        assert got > 0
+    else:
+        assert got in (0, size)
+
+
 def test_more_requests_than_the_submission_queue_holds(backend):
     if backend != "uring":
         pytest.skip("io_uring only")
