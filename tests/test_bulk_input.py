@@ -390,3 +390,216 @@ def test_start_tls_after_a_stream(backend, tls, kind):
         await talking
 
     run(main(), backend)
+
+
+@pytest.mark.parametrize("turns", [1, 2, 3])
+def test_a_slow_reader_does_not_pile_up_input(backend, turns):
+    """The protocol pauses for every piece and resumes a few turns later, as
+    servers do with a request body, and the peer keeps the socket full. What
+    was sent and not yet delivered stays in the kernel: under io_uring each
+    pause and resume could take in more than it gave out, without limit."""
+    piece = b"x" * 16000
+    cycles = 300
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        ours, peer = socket.socketpair()
+        ours.setblocking(False)
+        peer.setblocking(False)
+        sent = 0
+
+        def fill():
+            nonlocal sent
+            try:
+                while True:
+                    # A read ends at a piece that carries a descriptor, so no
+                    # receive buffer is full and the stream is never "bulk".
+                    sent += socket.send_fds(peer, [piece], [peer.fileno()])
+            except BlockingIOError:
+                pass
+
+        class Slow(asyncio.Protocol):
+            received = cycles_done = 0
+
+            def connection_made(self, transport):
+                self.transport = transport
+                fill()
+
+            def data_received(self, data):
+                self.received += len(data)
+                self.cycles_done += 1
+                if self.cycles_done == cycles:
+                    done.set_result(sent - self.received)
+                self.transport.pause_reading()
+                self.later(turns)
+
+            def later(self, n):
+                if done.done():
+                    return
+                fill()
+                if n:
+                    loop.call_soon(self.later, n - 1)
+                else:
+                    self.transport.resume_reading()
+
+        transport, protocol = await loop.connect_accepted_socket(Slow, ours)
+        waiting = await asyncio.wait_for(done, 30)
+        transport.abort()
+        peer.close()
+        return waiting
+
+    assert run(main(), backend) < 2 * MIB
+
+
+class Answering:
+    """Answers a request of `size` bytes from a task, as servers do, and
+    writes down what happened in which order."""
+
+    def __init__(self, size, do=None):
+        self.missing = size
+        self.do = do
+        self.events = []
+        self.lost = asyncio.get_running_loop().create_future()
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def took(self, n):
+        self.missing -= n
+        if self.missing == 0:
+            self.events.append("request")
+            if self.do == "pause":
+                self.transport.pause_reading()
+            elif self.do == "pause and resume":
+                self.transport.pause_reading()
+                self.transport.resume_reading()
+            self.task = asyncio.ensure_future(self.answer())
+
+    async def answer(self):
+        self.events.append("answer")
+        self.transport.write(b"answer")
+        if self.do == "pause":
+            await asyncio.sleep(0.01)
+            self.transport.resume_reading()
+
+    def eof_received(self):
+        self.events.append("eof")
+
+    def connection_lost(self, exc):
+        self.lost.set_result(exc)
+
+
+class AnsweringPlain(Answering, asyncio.Protocol):
+    def data_received(self, data):
+        self.took(len(data))
+
+
+class AnsweringBuffered(Answering, asyncio.BufferedProtocol):
+    buffer = memoryview(bytearray(16384))
+
+    def get_buffer(self, sizehint):
+        return self.buffer
+
+    def buffer_updated(self, nbytes):
+        self.took(nbytes)
+
+
+# 16384: the last read fills the protocol's buffer, 1 MiB: read in bulk mode.
+@pytest.mark.parametrize("size", [7, 16384, MIB])
+@pytest.mark.parametrize("kind", [AnsweringPlain, AnsweringBuffered])
+@pytest.mark.parametrize("do", [None, "pause", "pause and resume"])
+def test_the_end_does_not_overtake_the_answer(backend, kind, size, do):
+    """A client that sends its request and shuts down its side at once still
+    gets the answer: eof_received(), which closes the connection, comes after
+    the first step of the task that the request started, as under asyncio."""
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        ours, peer = tcp_pair()
+
+        def client():
+            peer.sendall(b"r" * size)
+            peer.shutdown(socket.SHUT_WR)
+            answer = b""
+            while data := peer.recv(100):
+                answer += data
+            return answer
+
+        talking = loop.run_in_executor(None, client)
+        time.sleep(0.02)  # a short request and its end are there before the first read
+        _, protocol = await loop.connect_accepted_socket(lambda: kind(size, do), ours)
+        assert await talking == b"answer"
+        assert await protocol.lost is None
+        assert protocol.events == ["request", "answer", "eof"]
+        peer.close()
+
+    run(main(), backend)
+
+
+def test_the_end_does_not_overtake_the_answer_tls(backend, tls):
+    server_ctx, client_ctx = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        ours, peer = tcp_pair()
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        client = client_ctx.wrap_bio(incoming, outgoing, server_hostname="localhost")
+
+        def handshake():
+            while True:
+                try:
+                    client.do_handshake()
+                    peer.sendall(outgoing.read())
+                    return
+                except ssl.SSLWantReadError:
+                    peer.sendall(outgoing.read())
+                    incoming.write(peer.recv(65536))
+
+        shaking = loop.run_in_executor(None, handshake)
+        _, protocol = await loop.connect_accepted_socket(
+            lambda: AnsweringPlain(7), ours, ssl=server_ctx)
+        await shaking
+        client.write(b"request")
+        peer.sendall(outgoing.read())
+        peer.shutdown(socket.SHUT_WR)
+        assert await protocol.lost is None
+        assert protocol.events == ["request", "answer", "eof"]
+        while data := peer.recv(65536):
+            incoming.write(data)
+        assert client.read(100) == b"answer"
+        peer.close()
+
+    run(main(), backend)
+
+
+def test_the_end_is_kept_when_the_loop_stops_first(backend):
+    """stop() from data_received(): the end is reported all the same, in this
+    run or the next."""
+    loop = ringloop.new_event_loop(backend="auto" if backend == "uring" else backend)
+    try:
+        events = []
+
+        class Stops(asyncio.Protocol):
+            def data_received(self, data):
+                events.append("data")
+                loop.stop()
+
+            def eof_received(self):
+                events.append("eof")
+
+            def connection_lost(self, exc):
+                events.append("lost")
+                loop.stop()
+
+        ours, peer = tcp_pair()
+        peer.sendall(b"request")
+        peer.shutdown(socket.SHUT_WR)
+        loop.run_until_complete(loop.connect_accepted_socket(Stops, ours))
+        loop.call_later(5, loop.stop)
+        while "lost" not in events and len(events) < 4:
+            loop.run_forever()
+        assert events == ["data", "eof", "lost"]
+        peer.close()
+    finally:
+        loop.close()

@@ -517,6 +517,7 @@ cdef class Transport:
     cdef bint recv_armed        # uring: multishot recv outstanding
     cdef bint bulk              # uring: no multishot recv, but recv() behind a poll (see _on_readable)
     cdef int read_streak        # uring: reads in a row that speak for changing `bulk`
+    cdef unsigned long read_turn  # uring: Core.turns when the multishot recv last delivered input
     cdef bint rpoll_armed       # uring: the poll for "readable" of a bulk stream is outstanding
     cdef bint hup_armed         # uring: the poll for "peer closed or reset" is outstanding
     cdef bint cancel_sent
@@ -724,6 +725,11 @@ cdef class Transport:
         cdef Core core = self.core
         if self.closed or self.eof_in or self.stash_eof or self.stash_err:
             return  # the end of input (or an error) is known, just not delivered yet
+        if self.stash is not None:
+            # _resume_stash() arms it once the stash is delivered. Armed now
+            # it would add up to 256 buffers each time the protocol pauses and
+            # resumes, and memory would grow as long as the peer sends faster.
+            return
         if core.uring:
             if self.recv_armed or self.rpoll_armed:
                 pass
@@ -805,6 +811,7 @@ cdef class Transport:
                         # the stash is delivered by a scheduled callback, and
                         # this must not overtake it.
                         if self.reading and self.stash is None:
+                            self.read_turn = core.turns
                             self._deliver(ll_buf_ptr(&core.ring, bid), res)
                         else:
                             self._stash(ll_buf_ptr(&core.ring, bid), res)
@@ -813,10 +820,18 @@ cdef class Transport:
                         ll_buf_return(&core.ring, bid)
             if res == 0:
                 if not self.closing:
-                    if self.reading and self.stash is None:
-                        self._on_eof()
-                    else:
+                    if not self.reading or self.stash is not None:
                         self.stash_eof = True
+                    elif self.read_turn == core.turns:
+                        # The peer sent its end together with its last input.
+                        # Report it behind the callbacks that input made
+                        # ready, as when it is read a turn later (epoll,
+                        # asyncio): a request is answered from a task, and
+                        # eof_received() mostly closes the connection.
+                        self.stash_eof = True
+                        self.loop.call_soon(self._resume_stash, context=self.ctx)
+                    else:
+                        self._on_eof()
             elif res == -ENOBUFS:
                 core.enobufs_count += 1
             elif res < 0 and res != -ECANCELED and res != -EINTR and res != -EAGAIN:
@@ -1478,7 +1493,10 @@ cdef class Transport:
             err = errno
             PyBuffer_Release(&view)
             if n == 0:
-                self._on_eof()
+                if total == 0:
+                    self._on_eof()
+                # else the next event reports the end, behind the callbacks that
+                # this input made ready (see _on_recv)
                 return total
             if n < 0:
                 if err != EAGAIN and err != EINTR:
