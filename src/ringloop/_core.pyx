@@ -3201,6 +3201,9 @@ cdef class Core:
         fd = sock.fileno()
         if fd < 0:
             raise ValueError("the socket is closed")
+        holder = self._fd_get(fd)
+        if holder is not None:
+            raise RuntimeError(f"File descriptor {fd} is used by a transport or a server ({holder!r})")
         self._ensure()
         t = Transport.__new__(Transport)
         peer.ss_family = AF_UNSPEC

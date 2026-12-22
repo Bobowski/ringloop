@@ -81,3 +81,54 @@ def test_an_ssl_socket_is_refused(backend, tls):  # noqa: F811
                 await loop.create_server(Recorder, sock=listener)
 
     run(main(), backend)
+
+
+# -- one transport per socket ------------------------------------------------------
+
+
+@pytest.mark.parametrize("second", ["create_connection", "connect_accepted_socket", "tls"])
+def test_a_second_transport_on_a_socket_is_refused(backend, tls, second):  # noqa: F811
+    _, client_context = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        ours, peer = stream_pair("tcp")
+        number = ours.fileno()
+        transport, protocol = await loop.create_connection(Recorder, sock=ours)
+        with pytest.raises(RuntimeError, match="is used by"):
+            if second == "create_connection":
+                await loop.create_connection(Recorder, sock=ours)
+            elif second == "connect_accepted_socket":
+                await loop.connect_accepted_socket(Recorder, ours)
+            else:
+                await loop.create_connection(Recorder, sock=ours, ssl=client_context, server_hostname="localhost")
+        # The first one goes on, and closes the socket at its end.
+        peer.sendall(b"for the first")
+        await settle()
+        assert bytes(protocol.data) == b"for the first"
+        transport.write(b"answer")
+        await settle()
+        assert peer.recv(100) == b"answer"
+        transport.close()
+        await asyncio.wait_for(protocol.lost, 5)
+        await settle()
+        assert not is_open(number)
+        assert peer.recv(1) == b""
+        peer.close()
+
+    run(main(), backend)
+
+
+def test_a_transport_on_a_listening_socket_is_refused(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        listener = socket.create_server((HOST, 0))
+        port = listener.getsockname()[1]
+        async with await loop.create_server(Recorder, sock=listener):
+            with pytest.raises(RuntimeError, match="is used by"):
+                await loop.create_connection(Recorder, sock=listener)
+            transport, protocol = await loop.create_connection(Recorder, HOST, port)  # it still accepts
+            transport.close()
+            await asyncio.wait_for(protocol.lost, 5)
+
+    run(main(), backend)
