@@ -8,9 +8,31 @@ The versions follow semantic versioning. The public interface is what
 
 ## Unreleased
 
+Security:
+
+- io_uring: a connection's input could pile up in the server's memory without
+  limit. It takes an application with ordinary flow control (pause in
+  `data_received()`, resume a turn later, as uvicorn does with a request body)
+  and a client that sends faster than the application reads: one plain upload
+  to uvicorn grew 1.1.0 by several hundred MiB in four seconds. The epoll
+  backend was never affected.
+
 Fixes. Each was reproduced on 1.1.0 first, and asyncio and uvloop were asked
 what the right behaviour is (`results/2026-12-22-audit/`).
 
+- io_uring: a client that sent its request and shut down its side at once
+  (`nc -N`) mostly got no answer: `eof_received()` came before the task that
+  `data_received()` had started. On both backends the same for a
+  `BufferedProtocol` whose buffer the request filled exactly.
+- `write()` and `writelines()` could call `resume_writing()` before they
+  returned, and what that wrote landed in the middle of a message the program
+  was writing in several calls. The protocol is resumed at the end of the
+  turn.
+- TLS: `BufferedProtocol`s that hand the connection to each other after every
+  message lost it with a `RecursionError` when a peer sent some 1000
+  messages at once.
+- A timer set by a finalizer while the loop dropped a timer that another
+  thread had cancelled could be lost.
 - epoll: a connection whose buffer never emptied kept every byte it had
   sent: streaming 48 MiB with 128 KiB queued grew the process by 48 MiB.
 - epoll: an event for a closed descriptor could call the reader registered

@@ -37,8 +37,8 @@ asyncio.run(main(), loop_factory=ringloop.new_event_loop)
   loop factory to run other projects' test suites on ringloop.
 - `asyncio.staggered.staggered_race` runs the connection attempts of Happy
   Eyeballs (the module has an `__all__`, but is not in the documentation).
-- A socket passed as `sock=` is held through its private `_io_refs` and
-  `_decref_socketios()`, as uvloop does (see "Known gaps").
+- A socket passed as `sock=` is held through its private `_io_refs` (and
+  `_closed`), as uvloop does (see "Known gaps").
 - `start_tls` on the server side moves bytes a `StreamReader` has already
   buffered (the client's ClientHello) into the TLS layer, through the
   reader's private `_buffer`, exactly as asyncio does (gh-142352). There is
@@ -233,6 +233,10 @@ thread runs it, the thread calling into it. That thread is the loop's
   nothing. On epoll a write of 16 KiB or more always tries this first,
   with `sendmsg` straight from the caller's memory; only what the socket did
   not take is copied.
+- **`write()` never calls back into `resume_writing()`.** When a write empties
+  the buffer of a paused protocol, the flush at the end of the turn resumes
+  it. A program may write one message with several calls, and what
+  `resume_writing()` writes must not land between them.
 - **`write()` after `close()` sends nothing.** asyncio drops it too, but only
   if the output buffer was empty at the `close()`.
 - **Output is copied, into pooled buffers.** A transport takes a buffer from
@@ -272,7 +276,10 @@ thread runs it, the thread calling into it. That thread is the loop's
 - **`pause_reading()` is lazy under io_uring.** The multishot recv stays
   armed, so a pause that ends within the same turn costs nothing. If data
   does arrive while paused it is kept, and only then is the recv cancelled
-  so TCP backpressure reaches the peer.
+  so TCP backpressure reaches the peer. After `resume_reading()` the kept
+  input is delivered first, and nothing new is read before it is gone: each
+  recv can take in 256 buffers, and a protocol that pauses for every piece
+  would otherwise take in more than it gives out, without limit.
 - **Closing cancels, then closes.** An io_uring request holds its file open,
   so `close(fd)` alone would leave the socket open while a recv is armed.
   The transport cancels its outstanding requests when it closes (one
@@ -298,7 +305,9 @@ thread runs it, the thread calling into it. That thread is the loop's
   rely on the order is kept: `await loop.create_connection()` (and
   `connect_accepted_socket`, `create_unix_connection`) returns before the
   first `data_received`; for these, reading starts one turn later, behind
-  the waiting task's step.
+  the waiting task's step. And an end of input that arrives in the same turn
+  as data is reported behind the callbacks that data made ready: a request is
+  answered from a task, and `eof_received()` mostly closes the connection.
 - **`sendfile` is `sendfile(2)`.** On a plain connection `loop.sendfile`
   takes the transport's write side (a `write()` meanwhile raises, as under
   asyncio), waits for buffered output to leave, and calls `sendfile(2)` on

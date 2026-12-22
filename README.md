@@ -184,8 +184,13 @@ a pre-fork server) share the connections evenly on both backends. After
   one when the transport closes (asyncio and uvloop close without a word).
 - `write_eof()` while `loop.sendfile()` runs raises `RuntimeError` (asyncio
   cuts the file short).
-- `add_reader` / `add_writer` refuse a descriptor that a transport or server
-  of the same loop owns.
+- `add_reader` / `add_writer` and `create_server(sock=...)` refuse a descriptor
+  that a transport or server of the same loop owns.
+- A socket passed as `sock=` stays open until its transport or server is
+  closed, also if the program closes the socket object (as under uvloop).
+  Under asyncio the connection then fails with `EBADF`.
+- `write()` after `close()` sends nothing. asyncio still sends it if older
+  output was waiting at the `close()`.
 
 ## Limits
 
