@@ -56,6 +56,8 @@ def _rss_kib():
 # -- FAILS on 1.1.0 (e495db9), passes here -----------------------------------
 
 
+@pytest.mark.skipif("asan" in os.environ.get("LD_PRELOAD", ""),
+                    reason="AddressSanitizer keeps freed memory: RSS says nothing")
 def test_c1_outbuf_bounded_growth_under_epoll():
     async def main():
         loop = asyncio.get_running_loop()

@@ -67,6 +67,7 @@ class Chaos(asyncio.Protocol):
     def connection_made(self, transport):
         self.transport = transport
         self.mode = None
+        self.ended = False
         self.loop = asyncio.get_running_loop()
 
     def data_received(self, data):
@@ -93,6 +94,9 @@ class Chaos(asyncio.Protocol):
             transport.pause_reading()
             self.loop.call_later(0.02, self.resume, data)
         elif self.mode == b"W":
+            if self.ended:
+                return  # a second piece of input: the write side is closed
+            self.ended = True
             transport.write(data)
             if transport.can_write_eof():
                 transport.write_eof()
