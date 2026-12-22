@@ -142,6 +142,13 @@ def _check_ssl_args(ssl, handshake_timeout, shutdown_timeout):
         raise ValueError("ssl_shutdown_timeout is only meaningful with ssl")
 
 
+def _check_not_ssl_socket(sock):
+    """The loop works on the descriptor: what it writes to an `SSLSocket`
+    would go out in the clear."""
+    if isinstance(sock, ssl_module.SSLSocket):
+        raise TypeError("Socket cannot be of type SSLSocket")
+
+
 class Server(asyncio.AbstractServer):
     """What `create_server` returns."""
 
@@ -405,7 +412,15 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             raise RuntimeError("Cannot run the event loop while another loop is running")
         new_task = not asyncio.isfuture(future)
         future = asyncio.ensure_future(future, loop=self)
-        future.add_done_callback(_stop_when_done)
+        running = True
+
+        def stop_when_done(fut):
+            # Called after this run has ended if it was interrupted (Ctrl-C) or
+            # stopped just as the future completed: the next run goes on.
+            if running:
+                _stop_when_done(fut)
+
+        future.add_done_callback(stop_when_done)
         try:
             self.run_forever()
         except BaseException:
@@ -414,7 +429,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 future.exception()
             raise
         finally:
-            future.remove_done_callback(_stop_when_done)
+            running = False
+            future.remove_done_callback(stop_when_done)
         if not future.done():
             raise RuntimeError("Event loop stopped before Future completed.")
         return future.result()
@@ -725,6 +741,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
 
     async def _sock_io(self, sock, writing, attempt):
         """Run `attempt()` now, or each time the socket becomes ready."""
+        if type(sock) is not socket.socket:  # asked first: isinstance() is slow to say no
+            _check_not_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:  # as asyncio: checked in debug mode
             raise ValueError("the socket must be non-blocking")
         try:
@@ -797,6 +815,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         return await self._sock_io(sock, False, attempt)
 
     async def sock_connect(self, sock, address):
+        _check_not_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:
             raise ValueError("the socket must be non-blocking")
         if sock.family in (socket.AF_INET, socket.AF_INET6):
@@ -848,6 +867,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
 
     async def _transport_for(self, sock, protocol_factory, ssl, server_hostname,
                              handshake_timeout, shutdown_timeout, *, server_side=False, passed=True):
+        if passed:
+            _check_not_ssl_socket(sock)
         try:
             sock.setblocking(False)
             protocol = protocol_factory()
@@ -977,6 +998,10 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                         [functools.partial(attempt, info) for info in infos],
                         happy_eyeballs_delay, loop=self)
                 if sock is None:
+                    if not errors:
+                        # Every attempt of the race failed with something else
+                        # than an OSError, which the race does not hand on.
+                        raise TimeoutError("create_connection failed")
                     if all_errors:
                         raise ExceptionGroup("create_connection failed", errors)
                     if len(errors) == 1:
@@ -1149,6 +1174,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 raise ValueError("Neither host/port nor sock were specified")
             if sock.type != socket.SOCK_STREAM:
                 raise ValueError(f"A Stream Socket was expected, got {sock!r}")
+            _check_not_ssl_socket(sock)
             sockets = [sock]
         for sock in sockets:
             sock.setblocking(False)
@@ -1200,6 +1226,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                 raise ValueError("path was not specified, and no sock specified")
             if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM:
                 raise ValueError(f"A UNIX Domain Stream Socket was expected, got {sock!r}")
+            _check_not_ssl_socket(sock)
         try:
             sock.setblocking(False)
         except BaseException:

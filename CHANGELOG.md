@@ -16,6 +16,17 @@ Security:
   and a client that sends faster than the application reads: one plain upload
   to uvicorn grew 1.1.0 by several hundred MiB in four seconds. The epoll
   backend was never affected.
+- TLS, both backends: the same with an `asyncio.BufferedProtocol` that pauses
+  after a buffer and resumes later. Protocols with `data_received()` and
+  streams were not affected.
+- TLS, both backends, any application: a client that kept asking for a
+  renegotiation (TLS 1.2) or a KeyUpdate (TLS 1.3) and never read made the
+  server keep every answer (in asyncio until Python 3.15.3: gh-160499).
+- A host name with a NUL is refused (`ValueError`), as under asyncio. The
+  resolver used the part before the NUL: `"127.0.0.1\0.example.org"` led to
+  127.0.0.1.
+- An `ssl.SSLSocket` passed as `sock=`, or to a `sock_*` method, is refused
+  (`TypeError`), as under asyncio. A transport wrote to it in the clear.
 
 Fixes. Each was reproduced on 1.1.0 first, and asyncio and uvloop were asked
 what the right behaviour is (`results/2026-12-22-audit/`).
@@ -73,6 +84,19 @@ what the right behaviour is (`results/2026-12-22-audit/`).
 - TLS: `pause_reading()` after `close()` kept the connection until the
   shutdown timeout, and `connection_lost()` got a `TimeoutError`.
 - A child forked from a protocol callback could run a timer of its parent.
+- A second stream transport on the same socket is refused, as under asyncio. On
+  epoll the first one heard nothing more after the second had closed.
+- Subprocesses: when the program (or `SIGCHLD` set to be ignored) had taken a
+  child's exit status, the return code was 0, a success; it is 255, with a
+  warning, as under asyncio.
+- Subprocesses: `kill()`, `terminate()` and `send_signal()` do nothing between
+  the exit of the child and `connection_lost()`, as in Python 3.14's asyncio;
+  they raised `ProcessLookupError`.
+- `run_until_complete()` after one that was interrupted (Ctrl-C) or stopped in
+  the turn in which its future completed raised "Event loop stopped before
+  Future completed"; `asyncio.run()` then left out a part of its cleanup.
+- `create_connection(happy_eyeballs_delay=...)` raised an `IndexError` when no
+  attempt ended in an `OSError` (a port above 65535); it is a `TimeoutError`.
 - A `KeyboardInterrupt` in `eof_received()` left the connection open for good
   if the program ran the loop again (and epoll spinning).
 

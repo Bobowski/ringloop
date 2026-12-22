@@ -2302,6 +2302,10 @@ def numeric_addrinfo(host, port, family, type, proto):
     (asyncio does the same)."""
     cdef char binary[16]
     cdef int af
+    if (isinstance(host, str) and "\0" in host) or (isinstance(host, bytes) and b"\0" in host):
+        # getaddrinfo() would take the part before the NUL: another host than
+        # the one the program has looked at.
+        raise ValueError("embedded null character")
     if host is None or proto not in (0, _TCP, _UDP):
         return None
     if type == _STREAM:
@@ -3202,6 +3206,11 @@ cdef class Core:
         fd = sock.fileno()
         if fd < 0:
             raise ValueError("the socket is closed")
+        holder = self._fd_get(fd)
+        if holder is not None and not (type(holder) is Transport and (<Transport>holder).closing):
+            # As asyncio. The descriptor of a transport that is closing may be
+            # taken over (after sock.detach()).
+            raise RuntimeError(f"File descriptor {fd} is used by a transport or a server ({holder!r})")
         self._ensure()
         t = Transport.__new__(Transport)
         peer.ss_family = AF_UNSPEC
