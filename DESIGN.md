@@ -222,7 +222,10 @@ thread runs it, the thread calling into it. That thread is the loop's
 - **Writes wait for the end of the turn.** `transport.write()` copies into
   an output buffer and marks the transport dirty; the next I/O turn flushes
   every dirty transport before entering the kernel. With io_uring, N
-  responses plus the wait for new input are one syscall. If more than the
+  responses plus the wait for new input are one syscall. A turn with a single
+  response is the exception: it goes out with a plain `send()`, because the
+  completion of a queued send would end the wait at once, and the loop would
+  enter the kernel twice per request. If more than the
   high-water mark is buffered, the transport first tries a plain
   non-blocking `send`, so a large response does not pause the protocol for
   nothing. On epoll a write of 16 KiB or more always tries this first,

@@ -1345,7 +1345,6 @@ cdef class Transport:
     cdef _flush(self):
         """Hand buffered output to the kernel (called once per turn)."""
         cdef Core core = self.core
-        cdef OutBuf tmp
         cdef ssize_t n
         self.dirty = False
         if self.closed or self.lost_scheduled or self.cur.len == self.cur.off:
@@ -1353,35 +1352,43 @@ cdef class Transport:
         if core.uring:
             if self.send_inflight:
                 return  # the send's completion flushes the rest
-            tmp = self.fly
-            self.fly = self.cur
-            self.cur = tmp
-            ll_prep_send(&core.ring, self.fd, self.fly.p + self.fly.off,
-                          self.fly.len - self.fly.off, ud_of(self, OP_SEND))
-            self.send_inflight = True
-            self.send_unsent = core.moving
-            self.ops += 1
-        else:
-            if self.pollout:
+            if not core.send_now or self.proto_paused:
+                self._queue_send()
                 return
-            n = c_send(self.fd, self.cur.p + self.cur.off,
-                       self.cur.len - self.cur.off, MSG_NOSIGNAL | MSG_DONTWAIT)
-            if n < 0:
-                if errno != EAGAIN and errno != EINTR:
-                    self._fatal_error(os_error(errno), "Fatal write error on socket transport")
-                    return
-                n = 0
-            self.cur.off += n
+        elif self.pollout:
+            return
+        n = c_send(self.fd, self.cur.p + self.cur.off,
+                   self.cur.len - self.cur.off, MSG_NOSIGNAL | MSG_DONTWAIT)
+        if n < 0:
+            if errno != EAGAIN and errno != EINTR:
+                self._fatal_error(os_error(errno), "Fatal write error on socket transport")
+                return
+            n = 0
+        self.cur.off += n
+        self._sync_buffered()
+        if self.cur.off == self.cur.len:
+            self.core._give(&self.cur)
             self._sync_buffered()
-            if self.cur.off < self.cur.len:
-                self.pollout = True
-                self._epoll_update()
-                if n > 0 and not self.lost_scheduled and self.proto_paused and self._buffered() <= self.low:
-                    self._drained()
-            else:
-                self.core._give(&self.cur)
-                self._sync_buffered()
+            self._drained()
+        elif core.uring:
+            self._queue_send()
+        else:
+            self.pollout = True
+            self._epoll_update()
+            if n > 0 and not self.lost_scheduled and self.proto_paused and self._buffered() <= self.low:
                 self._drained()
+
+    @cython.final
+    cdef inline void _queue_send(self) noexcept:
+        """uring: queue a send of what `cur` holds."""
+        cdef OutBuf tmp = self.fly
+        self.fly = self.cur
+        self.cur = tmp
+        ll_prep_send(&self.core.ring, self.fd, self.fly.p + self.fly.off,
+                      self.fly.len - self.fly.off, ud_of(self, OP_SEND))
+        self.send_inflight = True
+        self.send_unsent = self.core.moving
+        self.ops += 1
 
     cdef _on_send(self, int res):
         cdef Core core = self.core
@@ -1537,9 +1544,7 @@ cdef class Transport:
             # Small protocol buffer (< 16 KiB): read up to SCRATCH_SIZE in
             # one recv and hand it over in pieces.
         if self.core.scratch == NULL:
-            self.core.scratch = <char *>malloc(SCRATCH_SIZE)
-            if self.core.scratch == NULL:
-                raise MemoryError()
+            self.core._scratch()
         # MSG_DONTWAIT: never block the loop, even if someone made the
         # socket blocking behind the transport's back.
         n = c_recv(self.fd, self.core.scratch, SCRATCH_SIZE, MSG_DONTWAIT)
@@ -2238,6 +2243,7 @@ cdef class Core:
     cdef dict watch            # fd -> [reader Handle | None, writer Handle | None, uint32 gen]
     cdef list dirty
     cdef list dirty_spare
+    cdef bint send_now         # uring: _flush() calls send() instead of queueing a request (see _flush_dirty)
     cdef list hups             # transports whose "peer closed" poll fired in this run of completions
     cdef set live
     cdef FdSlot *fd_table      # flat C lookup for fd < FD_TABLE_MAX
@@ -2460,6 +2466,14 @@ cdef class Core:
                 raise MemoryError()
         ll_store_int(&self.ready, 1)
         return 0
+
+    cdef char *_scratch(self) except NULL:
+        """The read buffer all recv() calls of the loop share, made on first use."""
+        if self.scratch == NULL:
+            self.scratch = <char *>malloc(SCRATCH_SIZE)
+            if self.scratch == NULL:
+                raise MemoryError()
+        return self.scratch
 
     def _choose_backend(self):
         self._ensure()
@@ -3051,6 +3065,11 @@ cdef class Core:
             return
         self.dirty = self.dirty_spare
         self.dirty_spare = dirty
+        # io_uring: the completion of a queued send ends the wait that
+        # follows, for nothing: the loop then enters the kernel a second time
+        # to wait for input. When there is only one send and the loop is about
+        # to sleep, a plain send() saves that turn.
+        self.send_now = self.uring and n == 1 and not PyList_GET_SIZE((<LoopCore>self.loop).ready)
         i = 0
         try:
             while i < n:
@@ -3058,6 +3077,7 @@ cdef class Core:
                 i += 1
                 t._flush()
         finally:
+            self.send_now = False
             if i < n:
                 # A callback raised (Ctrl-C in resume_writing): the rest
                 # still have output waiting and stay queued.

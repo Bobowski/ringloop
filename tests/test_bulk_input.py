@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import random
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -14,7 +15,7 @@ import pytest
 
 import ringloop
 
-from .test_loop import backend, run  # noqa: F401  (fixture)
+from .test_loop import backend, run, tls  # noqa: F401  (fixtures)
 
 MIB = 1 << 20
 
@@ -353,3 +354,39 @@ def test_stream_moves_to_another_thread(backend):
         assert log.digest.digest() == hashlib.sha256(bytes(2 * MIB) + data).digest()
     finally:
         loop.close()
+
+
+@pytest.mark.parametrize("kind", ["plain", "buffered"])
+def test_start_tls_after_a_stream(backend, tls, kind):
+    server_ctx, client_ctx = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        log = Log()
+        ours, peer = tcp_pair()
+        plain, secret = random.randbytes(2 * MIB), random.randbytes(2 * MIB)
+
+        def client():
+            peer.sendall(plain)
+            assert peer.recv(2) == b"go"
+            with client_ctx.wrap_socket(peer, server_hostname="localhost") as sock:
+                sock.sendall(secret)
+                assert sock.recv(4) == b"done"
+                try:
+                    sock.unwrap()
+                except (OSError, ssl.SSLError):
+                    pass
+
+        protocol = KINDS[kind](log)
+        transport, _ = await loop.create_connection(lambda: protocol, sock=ours)
+        talking = loop.run_in_executor(None, client)
+        await log.until(2 * MIB)
+        transport.write(b"go")
+        log.transport = await loop.start_tls(transport, protocol, server_ctx, server_side=True)
+        await log.until(4 * MIB)
+        assert log.digest.digest() == hashlib.sha256(plain + secret).digest()
+        log.transport.write(b"done")
+        log.transport.close()
+        await talking
+
+    run(main(), backend)
