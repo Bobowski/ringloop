@@ -396,7 +396,8 @@ thread runs it, the thread calling into it. That thread is the loop's
   (7.0, and Ubuntu's 6.8) and, in a virtual machine (virtme-ng), on the
   latest 6.1, 6.6 and 6.12 kernels.
 - `tests/soak`: a server under clients that misbehave, then a check that
-  nothing is left behind.
+  nothing is left behind; and `fuzz_streams.py`, random operations in random
+  callbacks with every byte checked (run by hand, best with the sanitizers).
 - The fallback on systems other than Linux: CI installs the package on macOS
   and Windows and runs a program on it.
 - [Stario](https://stario.dev)'s suite, through `ringloop.pytest_plugin`
@@ -424,6 +425,7 @@ CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g" \
 LDFLAGS="-fsanitize=address,undefined" python setup.py build_ext --inplace --force
 LD_PRELOAD=$(gcc -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0 \
 PYTHONMALLOC=malloc python -m pytest tests/test_loop.py tests/test_robustness.py
+# and with the same environment: python tests/soak/fuzz_streams.py uring 300
 ```
 
 Performance against another checkout (built in place), interleaved:
