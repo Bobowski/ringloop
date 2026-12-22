@@ -183,6 +183,11 @@ cdef extern from "<sys/eventfd.h>" nogil:
         EFD_CLOEXEC
 
 cdef extern from "<poll.h>" nogil:
+    struct pollfd:
+        int fd
+        short events
+        short revents
+    int c_poll "poll"(pollfd *fds, unsigned long nfds, int timeout)
     enum:
         POLLIN
         POLLOUT
@@ -2040,6 +2045,7 @@ cdef class Listener:
 
     cdef _on_epoll(self):
         cdef int i, fd, err, limit
+        cdef pollfd more
         if self.backlog <= 0:
             limit = 1
         elif self.backlog > ACCEPT_BATCH_MAX:
@@ -2047,6 +2053,14 @@ cdef class Listener:
         else:
             limit = self.backlog
         for i in range(limit):
+            if i == 1:
+                # Mostly one connection waits. Ask before the second accept4():
+                # on an empty queue it costs three times as much, because the
+                # kernel makes a socket and a file before it looks.
+                more.fd = self.fd
+                more.events = POLLIN
+                if c_poll(&more, 1, 0) == 0:
+                    return
             self.peer_len = sizeof(self.peer)
             fd = c_accept4(self.fd, <sockaddr *>&self.peer, &self.peer_len, SOCK_NONBLOCK | SOCK_CLOEXEC)
             if fd < 0:
