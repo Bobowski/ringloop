@@ -8,6 +8,9 @@ import socket
 
 import pytest
 
+import ringloop
+
+from .test_bulk_input import tcp_pair
 from .test_loop import HOST, Recorder, backend, run  # noqa: F401  (fixture)
 
 VAR = contextvars.ContextVar("VAR", default="nobody")
@@ -97,3 +100,69 @@ def test_a_signal_handler_runs_in_the_context_it_was_added_in(backend):
             loop.remove_signal_handler(two)
 
     run(main(), backend)
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("before", ["nothing", "paused", "output waiting", "bulk input"])
+def test_an_interrupt_in_eof_received(backend, before, interrupt):
+    # The connection must still end when the program runs the loop again.
+    class Protocol(Recorder):
+        ends = 0
+
+        def eof_received(self):
+            self.ends += 1
+            if self.ends == 1:
+                raise interrupt
+
+    async def begin():
+        transport, protocol = await loop.create_connection(Protocol, sock=ours)
+        size = 0
+        if before == "bulk input":
+            ours.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            size = 3_000_000
+            for _ in range(size // 100_000):
+                await loop.run_in_executor(None, peer.sendall, bytes(100_000))
+        elif before == "output waiting":
+            transport.write(bytes(8_000_000))
+        elif before == "paused":
+            await asyncio.sleep(0.01)
+            transport.pause_reading()
+            size = 5
+            peer.sendall(b"input")
+        peer.shutdown(socket.SHUT_WR)
+        if before == "paused":
+            await asyncio.sleep(0.02)
+            transport.resume_reading()
+        await asyncio.sleep(0.05)  # the interrupt comes meanwhile
+        return protocol, size
+
+    ours, peer = tcp_pair()
+    ours.setblocking(False)
+    loop = ringloop.new_event_loop(backend=backend)
+    interrupts = []
+
+    def run_on(future):
+        while not future.done():
+            guard = loop.call_later(10, loop.stop)
+            try:
+                loop.run_until_complete(future)
+            except interrupt as exc:
+                interrupts.append(exc)
+            finally:
+                guard.cancel()
+        return future.result()
+
+    protocol, size = run_on(loop.create_task(begin()))
+    if before == "output waiting":
+        def drain():
+            while peer.recv(1 << 20):
+                pass
+        reader = loop.run_in_executor(None, drain)
+    run_on(protocol.lost)
+    if before == "output waiting":
+        run_on(reader)
+    assert len(interrupts) == 1
+    assert protocol.ends == 2
+    assert len(protocol.data) == size
+    peer.close()
+    loop.close()

@@ -928,6 +928,11 @@ cdef class Transport:
         try:
             keep_open = self.protocol.eof_received()
         except (SystemExit, KeyboardInterrupt):
+            # Not decided what becomes of the connection: if the program runs
+            # the loop again, the socket reports its end once more.
+            self.eof_in = False
+            if self.reading and not self.closing:
+                self._arm_recv()
             raise
         except BaseException as exc:
             self._fatal_error(exc, "Fatal error: protocol.eof_received() call failed.")
