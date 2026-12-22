@@ -28,7 +28,7 @@ import weakref
 from asyncio.staggered import staggered_race
 from asyncio.trsock import TransportSocket
 
-from ._core import LoopCore
+from ._core import LoopCore, numeric_addrinfo
 from .extras import ExtrasMixin
 from .tls import SSLTransport
 
@@ -113,48 +113,6 @@ def _stop_when_done(fut):
 
 def _noop_signal_handler(signum, frame):
     """The loop reads the signal from the wake-up socket instead."""
-
-
-def _numeric_addrinfo(host, port, family, type, proto):
-    """What getaddrinfo would answer for a numeric address, or None.
-
-    Saves the trip through the thread pool when there is nothing to look up
-    (asyncio does the same)."""
-    if host is None or proto not in (0, socket.IPPROTO_TCP, socket.IPPROTO_UDP):
-        return None
-    if type == socket.SOCK_STREAM:
-        proto = socket.IPPROTO_TCP
-    elif type == socket.SOCK_DGRAM:
-        proto = socket.IPPROTO_UDP
-    else:
-        return None
-    if port is None or port == "" or port == b"":
-        port = 0
-    else:
-        try:
-            port = int(port)
-        except (TypeError, ValueError):
-            return None  # a service name
-    if isinstance(host, bytes):
-        try:
-            host = host.decode("idna")
-        except UnicodeError:
-            return None
-    if not isinstance(host, str) or "%" in host:
-        return None  # a scoped IPv6 address needs getaddrinfo
-    if family == socket.AF_UNSPEC:
-        families = (socket.AF_INET, socket.AF_INET6)
-    else:
-        families = (family,)
-    for af in families:
-        try:
-            socket.inet_pton(af, host)
-        except (OSError, ValueError):
-            continue
-        if af == socket.AF_INET6:
-            return af, type, proto, "", (host, port, 0, 0)
-        return af, type, proto, "", (host, port)
-    return None
 
 
 def _interleave_addrinfos(infos, first_family_count=1):
@@ -660,7 +618,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         return await self.run_in_executor(None, socket.getnameinfo, sockaddr, flags)
 
     async def _resolve(self, host, port, *, family=0, type=socket.SOCK_STREAM, proto=0, flags=0):
-        info = _numeric_addrinfo(host, port, family, type, proto)
+        info = numeric_addrinfo(host, port, family, type, proto)
         if info is not None:
             return [info]
         infos = await self.getaddrinfo(host, port, family=family, type=type, proto=proto, flags=flags)

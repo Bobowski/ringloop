@@ -120,6 +120,7 @@ cdef extern from "<netinet/in.h>" nogil:
 
 cdef extern from "<arpa/inet.h>" nogil:
     const char *inet_ntop(int af, const void *src, char *dst, unsigned int size)
+    int inet_pton(int af, const char *src, void *dst)
 
 cdef extern from "<sys/uio.h>" nogil:
     struct iovec:
@@ -146,6 +147,7 @@ cdef extern from "<sys/socket.h>" nogil:
     struct sockaddr_storage:
         unsigned short ss_family
     enum:
+        AF_UNSPEC
         AF_INET
         AF_INET6
         AF_UNIX
@@ -321,6 +323,8 @@ cdef object BufferedProtocol = asyncio.BufferedProtocol
 cdef bint _PY314 = sys.version_info >= (3, 14)
 cdef object copy_context = contextvars.copy_context
 cdef object _MISSING = object()
+cdef object _STREAM = _socket.SOCK_STREAM, _DGRAM = _socket.SOCK_DGRAM
+cdef object _TCP = _socket.IPPROTO_TCP, _UDP = _socket.IPPROTO_UDP
 
 # asyncio's wording (its debug mode raises the same error).
 cdef str WRONG_THREAD = "Non-thread-safe operation invoked on an event loop other than the current one"
@@ -2100,6 +2104,49 @@ cdef class Listener:
         self.core.live.discard(self)
 
 
+def numeric_addrinfo(host, port, family, type, proto):
+    """What getaddrinfo would answer for a numeric address, or None.
+
+    Saves the trip through the thread pool when there is nothing to look up
+    (asyncio does the same)."""
+    cdef char binary[16]
+    cdef bytes text
+    cdef int af = family
+    if host is None or proto not in (0, _TCP, _UDP):
+        return None
+    if type == _STREAM:
+        proto = _TCP
+    elif type == _DGRAM:
+        proto = _UDP
+    else:
+        return None
+    try:
+        if isinstance(host, bytes):
+            host = host.decode("idna")
+        text = host.encode()
+    except (AttributeError, UnicodeError):
+        return None
+    if b"\0" in text:
+        return None
+    # (A scoped IPv6 address, with "%", is not numeric for inet_pton.)
+    if (af == AF_UNSPEC or af == AF_INET) and inet_pton(AF_INET, text, binary) == 1:
+        af = AF_INET
+    elif (af == AF_UNSPEC or af == AF_INET6) and inet_pton(AF_INET6, text, binary) == 1:
+        af = AF_INET6
+    else:
+        return None
+    if port is None or port == "" or port == b"":
+        port = 0
+    else:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return None  # a service name
+    if af == AF_INET6:
+        return _socket.AF_INET6, type, proto, "", (host, port, 0, 0)
+    return _socket.AF_INET, type, proto, "", (host, port)
+
+
 cdef inline double monotonic() noexcept nogil:
     cdef timespec ts
     clock_gettime(CLOCK_MONOTONIC, &ts)
@@ -2858,11 +2905,14 @@ cdef class Core:
         if fd < 0:
             raise ValueError("the socket is closed")
         self._ensure()
-        if sock.family in (_socket.AF_INET, _socket.AF_INET6) and sock.type == _socket.SOCK_STREAM:
-            c_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))  # as asyncio
         t = Transport.__new__(Transport)
+        peer.ss_family = AF_UNSPEC
         if c_getpeername(fd, <sockaddr *>&peer, &peer_len) == 0:
             t._set_peer(&peer, peer_len)
+        if peer.ss_family != AF_UNIX:
+            # As asyncio, for TCP; other sockets refuse it. (Asking the socket
+            # object for its family and type costs more than the call.)
+            c_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))
         ctx = copy_context()
         t._init(self, fd, sock, protocol, dict(extra) if extra else None, server, ctx)
         loop = self.loop

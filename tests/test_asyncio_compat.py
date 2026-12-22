@@ -902,3 +902,27 @@ def test_a_server_cannot_start_on_a_closed_loop(backend):
         server._start_serving()
     for sock in socks:
         sock.close()
+
+
+@pytest.mark.parametrize("host, port, family, answer", [
+    ("127.0.0.1", 80, 0, (socket.AF_INET, ("127.0.0.1", 80))),
+    (b"127.0.0.1", "80", socket.AF_INET, (socket.AF_INET, ("127.0.0.1", 80))),
+    ("::1", None, 0, (socket.AF_INET6, ("::1", 0, 0, 0))),
+    ("::1", 80, socket.AF_INET, None),
+    ("127.0.0.1", 80, socket.AF_INET6, None),
+    ("127.0.0.1", 80, socket.AF_UNIX, None),
+    ("127.0.0.1", "http", 0, None),
+    ("fe80::1%lo", 80, 0, None),     # a scope needs the resolver
+    ("127.0.0.1\0", 80, 0, None),
+    ("127.1", 80, 0, None),
+    ("\ud800", 80, 0, None),
+    ("localhost", 80, 0, None),
+    (None, 80, 0, None),
+])
+def test_numeric_addresses_skip_the_resolver(host, port, family, answer):
+    from ringloop._core import numeric_addrinfo
+
+    got = numeric_addrinfo(host, port, family, socket.SOCK_STREAM, 0)
+    assert got == (answer and (answer[0], socket.SOCK_STREAM, socket.IPPROTO_TCP, "", answer[1]))
+    if answer:
+        assert got in socket.getaddrinfo(host, port, family, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
