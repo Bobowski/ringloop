@@ -2944,13 +2944,16 @@ cdef class Core:
                 if t.eof_again is not None:
                     (<Handle>t.eof_again).cancel()
                     t.eof_again = None
-                t.protocol = None
+                # get_protocol() and get_extra_info() may run on another thread.
+                with cython.critical_section(t):
+                    protocol, t.protocol = t.protocol, None
+                    extra, t.extra = t.extra, None
+                protocol = extra = None
                 t.tls_proto = None
                 t.p_get_buffer = t.p_buffer_updated = t.p_data_received = None
                 t.server = None
                 t.wwaiter = None
                 t.stash = None
-                t.extra = None
                 t.ctx = None
                 out_free(&t.cur)
                 if t.send_inflight and not t.send_unsent:
