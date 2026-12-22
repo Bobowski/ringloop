@@ -520,10 +520,24 @@ cdef class SSLTransport:
         if not ll_load_int_relaxed(&self._app_paused):
             return
         ll_store_int_relaxed(&self._app_paused, 0)
-        if self._raw is not None:
+        if self._raw is None:
+            return
+        if self._state != _TLS_OPEN:
             self._raw.resume_reading()
-            if self._state == _TLS_OPEN:
-                self._loop.call_soon(self._read_app)
+        elif self._incoming.pending <= HIGH_WATER:
+            self._raw.resume_reading()
+            self._loop.call_soon(self._read_app)
+        else:
+            # Much is waiting already: first see how much of it the application
+            # takes before it pauses again. An application that pauses after
+            # every buffer would otherwise take in more with each resume than
+            # it gives out, without limit.
+            self._loop.call_soon(self._read_app)
+            self._loop.call_soon(self._resume_raw)
+
+    def _resume_raw(self):
+        if self._raw is not None and not ll_load_int_relaxed(&self._app_paused):
+            self._raw.resume_reading()
 
     def is_reading(self):
         return not ll_load_int_relaxed(&self._app_paused) and not ll_load_int_relaxed(&self._closing)
