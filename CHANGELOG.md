@@ -42,6 +42,9 @@ what the right behaviour is (`results/2026-12-22-audit/`).
   longer ends the connection.
 - `server.close()` did nothing if the program had already closed the listening
   socket it passed; under io_uring the server went on accepting.
+- A second server on the same listening socket in the same loop took the first
+  one down (epoll), or was closed in its place (io_uring). It is refused with
+  a `RuntimeError`, and the first goes on.
 - epoll: `resume_writing()` could run outside the connection's context.
 - A signal handler ran in the context of the loop's first
   `add_signal_handler()` call instead of its own.

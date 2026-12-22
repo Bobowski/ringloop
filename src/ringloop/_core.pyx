@@ -3193,6 +3193,9 @@ cdef class Core:
                                                     backlog, handshake_timeout, shutdown_timeout))
         if self.closed:
             raise RuntimeError("Event loop is closed")
+        holder = self._fd_get(sock.fileno())
+        if holder is not None:
+            raise RuntimeError(f"File descriptor {sock.fileno()} is used by a transport or a server ({holder!r})")
         self._ensure()
         l = Listener.__new__(Listener)
         check_aligned(l)
@@ -3224,13 +3227,13 @@ cdef class Core:
         hold_socket(sock)
         l.sock_held = True
 
-    def unlisten(self, sock):
-        """Stop accepting on `sock` and close it (now, or as soon as no
-        queued request names its descriptor)."""
+    def unlisten(self, sock, server):
+        """Stop accepting on `sock` for `server` and close it (now, or as soon
+        as no queued request names its descriptor)."""
         if not owned(self):
-            return self._claimed_call(Core.unlisten, (self, sock))
+            return self._claimed_call(Core.unlisten, (self, sock, server))
         holder = self._fd_get(sock.fileno())
-        if type(holder) is Listener:
+        if type(holder) is Listener and (<Listener>holder).server is server:
             (<Listener>holder)._close()
         else:
             sock.close()

@@ -215,7 +215,7 @@ class Server(asyncio.AbstractServer):
                 armed.append(sock)
         except BaseException:
             for sock in armed:
-                self._loop._core.unlisten(sock)
+                self._loop._core.unlisten(sock, self)
             raise
         self._serving = True
 
@@ -254,7 +254,7 @@ class Server(asyncio.AbstractServer):
             self._unlink_unix_path(sock)
             # The core closes the socket: at once, or (io_uring) as soon as no
             # queued request names its descriptor any more.
-            self._loop._core.unlisten(sock)
+            self._loop._core.unlisten(sock, self)
         self._serving = False
         if self._serving_forever_fut is not None and not self._serving_forever_fut.done():
             self._serving_forever_fut.cancel()

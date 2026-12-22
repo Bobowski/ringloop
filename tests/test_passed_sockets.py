@@ -197,6 +197,47 @@ def test_two_loops_share_a_listening_socket(backend):
     assert refuses(address)
 
 
+def test_a_second_server_on_the_same_socket_is_refused(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        ours, number, address = listening()
+        server = await loop.create_server(Recorder, sock=ours)
+        with pytest.raises(RuntimeError, match="is used by"):
+            await loop.create_server(Recorder, sock=ours)
+        transport, _ = await loop.create_connection(Recorder, *address)  # the first goes on
+        await settle()
+        assert len(server._clients) == 1
+        transport.close()
+        server.close()
+        await settle()
+        assert not is_open(number)
+        assert refuses(address)
+        again = await loop.create_server(Recorder, *address)
+        assert not refuses(address)
+        again.close()
+
+    run(main(), backend)
+
+
+def test_a_server_on_the_socket_of_a_transport_is_refused(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        ours, peer = stream_pair("tcp")
+        transport, protocol = await open_stream("tcp", ours)
+        with pytest.raises((OSError, RuntimeError)):
+            await loop.create_server(Recorder, sock=ours)
+        transport.write(b"still here")
+        await settle()
+        assert peer.recv(100) == b"still here"
+        transport.close()
+        await protocol.lost
+        await settle()
+        assert ours._io_refs == 0 and ours.fileno() == -1
+        peer.close()
+
+    run(main(), backend)
+
+
 def test_nothing_is_held_after_a_failure(backend):
     class NoProtocol:
         pass
