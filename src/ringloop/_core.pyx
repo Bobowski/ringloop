@@ -282,6 +282,7 @@ DEF OP_ACCEPT = 3
 DEF OP_EPOLL = 4
 DEF OP_WRITABLE = 5
 DEF OP_HUP = 6
+DEF OP_READABLE = 7
 DEF OP_MASK = 7
 
 # On some kernels (6.17, not 6.1-6.13) ring memory is charged to
@@ -297,7 +298,7 @@ DEF RING_ENTRIES = 1024
 # count is a memory choice. Their ring is 16 bytes per buffer.
 DEF RECV_BUFS = 256
 DEF RECV_BUF_SIZE = 16384
-DEF SCRATCH_SIZE = 262144    # epoll backend read buffer (one per loop)
+DEF SCRATCH_SIZE = 262144    # read buffer of recv() (one per loop; on uring from the first bulk stream on)
 DEF MAX_EVENTS = 1024
 DEF OUT_MIN = 1024
 DEF OUT_KEEP = 262144        # output buffers above this are freed, not pooled
@@ -306,8 +307,10 @@ DEF POOL_BYTES_MAX = 4194304 # 4 MiB cap on idle pooled output buffers per loop
 DEF HIGH_WATER = 65536
 DEF LOW_WATER = 16384
 DEF DIRECT_SEND_THRESHOLD = 16384  # epoll: direct send/sendmsg without copying
-DEF DIRECT_READ_MIN = 16384        # epoll: smallest protocol buffer that recv() fills directly
+DEF DIRECT_READ_MIN = 16384        # smallest protocol buffer that recv() fills directly
 DEF DIRECT_READS_MAX = 16          # ... and how many of them per event
+DEF BULK_AFTER = 4                 # uring: full receive buffers in a row that make a stream "bulk"
+DEF BULK_UNTIL = 16                # ... and reads smaller than such a buffer, in a row, that end it
 DEF FD_TABLE_INIT = 256
 DEF FD_TABLE_MAX = 65536
 DEF FD_KIND_NONE = 0
@@ -485,6 +488,9 @@ cdef class Transport:
     cdef bint send_unsent       # uring: the send SQE was queued on a ring that is being replaced
     cdef unsigned long wgen     # bumped by every write()/writelines()/abort: see writelines
     cdef bint recv_armed        # uring: multishot recv outstanding
+    cdef bint bulk              # uring: no multishot recv, but recv() behind a poll (see _on_readable)
+    cdef int read_streak        # uring: reads in a row that speak for changing `bulk`
+    cdef bint rpoll_armed       # uring: the poll for "readable" of a bulk stream is outstanding
     cdef bint hup_armed         # uring: the poll for "peer closed or reset" is outstanding
     cdef bint cancel_sent
     cdef bint send_inflight     # uring: send SQE outstanding
@@ -702,7 +708,13 @@ cdef class Transport:
         if self.closed or self.eof_in or self.stash_eof or self.stash_err:
             return  # the end of input (or an error) is known, just not delivered yet
         if core.uring:
-            if not self.recv_armed:
+            if self.recv_armed or self.rpoll_armed:
+                pass
+            elif self.bulk:
+                ll_prep_poll(&core.ring, self.fd, POLLIN, ud_of(self, OP_READABLE))
+                self.rpoll_armed = True
+                self.ops += 1
+            else:
                 ll_prep_recv_multishot(&core.ring, self.fd, ud_of(self, OP_RECV))
                 self.recv_armed = True
                 self.cancel_sent = False
@@ -759,6 +771,14 @@ cdef class Transport:
         if not more:
             self.recv_armed = False
             self.ops -= 1
+        if not self.bulk:
+            self.read_streak = self.read_streak + 1 if res == RECV_BUF_SIZE else 0
+            if self.read_streak == BULK_AFTER:
+                # What the kernel has already put into buffers still arrives
+                # here; the recv's final completion arms the poll (_arm_recv).
+                self.bulk = True
+                self.read_streak = 0
+                self._cancel_recv()
         try:
             if flags & LL_CQE_F_BUFFER:
                 bid = flags >> LL_CQE_BUFFER_SHIFT
@@ -801,6 +821,38 @@ cdef class Transport:
                     self._maybe_release()
                 elif self.reading and not self.closing:
                     self._arm_recv()
+
+    # A multishot recv is the cheapest way to take in small messages, and an
+    # expensive one for a stream of data: one io_uring_enter hands over up to
+    # all 256 receive buffers, so the bytes go through 4 MiB of memory that
+    # is no longer in the cache, are copied once more into the protocol's
+    # buffer, and pile up in the stash when the protocol pauses. A stream that
+    # fills BULK_AFTER buffers in a row is therefore read as under epoll, with
+    # recv() when a one-shot poll says so. The order holds because the poll is
+    # armed only after the final completion of the multishot recv, and the
+    # other way round.
+
+    cdef _on_readable(self):
+        """uring: the poll of a bulk stream completed."""
+        self.ops -= 1
+        self.rpoll_armed = False
+        if self.closed:
+            self._maybe_release()
+            return
+        if self.closing or self.eof_in or not self.reading or self.stash is not None:
+            return  # resume_reading() or _resume_stash() arms it again
+        try:
+            if self._read_ready() >= RECV_BUF_SIZE:
+                self.read_streak = 0
+            else:
+                self.read_streak += 1
+                if self.read_streak == BULK_UNTIL:
+                    self.bulk = False
+                    self.read_streak = 0
+        finally:
+            # Also when a callback raised (Ctrl-C), as in _on_recv.
+            if self.reading and not self.closing:
+                self._arm_recv()
 
     cdef _stash(self, const char *p, Py_ssize_t n):
         if self.stash is None:
@@ -1366,11 +1418,11 @@ cdef class Transport:
             self._flush()
         self._drained()
 
-    cdef bint _recv_into_protocol(self) except -1:
-        """epoll: recv() into the protocol's own buffer. False when that
-        buffer is too small to be worth a system call each."""
+    cdef Py_ssize_t _recv_into_protocol(self) except -2:
+        """recv() into the protocol's own buffer. Returns the bytes read, or
+        -1 when that buffer is too small to be worth a system call each."""
         cdef Py_buffer view
-        cdef Py_ssize_t size
+        cdef Py_ssize_t size, total = 0
         cdef ssize_t n
         cdef int err, i
         cdef object buf, proto_before
@@ -1383,7 +1435,7 @@ cdef class Transport:
                 raise
             except BaseException as exc:
                 self._fatal_error(exc, "Fatal error: protocol.get_buffer() call failed.")
-                return True
+                return total
             size = view.len
             if size == 0:
                 PyBuffer_Release(&view)
@@ -1391,38 +1443,37 @@ cdef class Transport:
                     RuntimeError("get_buffer() returned an empty buffer"),
                     "Fatal error: protocol.get_buffer() call failed.",
                 )
-                return True
+                return total
             if self.closing or self.closed or not self.reading or self.protocol is not proto_before:
                 PyBuffer_Release(&view)
-                return True
+                return total
             if size < DIRECT_READ_MIN:
                 PyBuffer_Release(&view)
-                return i > 0  # after a direct read: the rest next turn
+                return total if i > 0 else -1  # after a direct read: the rest next turn
             n = c_recv(self.fd, view.buf, size, MSG_DONTWAIT)
             err = errno
             PyBuffer_Release(&view)
             if n == 0:
                 self._on_eof()
-                return True
+                return total
             if n < 0:
                 if err != EAGAIN and err != EINTR:
                     self._fatal_error(os_error(err), "Fatal read error on socket transport")
-                return True
+                return total
+            total += n
             try:
                 self.p_buffer_updated(n)
             except (SystemExit, KeyboardInterrupt):
                 raise
             except BaseException as exc:
                 self._fatal_error(exc, "Fatal error: protocol.buffer_updated() call failed.")
-                return True
+                return total
             if (n < size or self.closing or self.closed or not self.reading
                     or not self.buffered or self.protocol is not proto_before):
-                return True
-        return True
+                return total
+        return total
 
     cdef _on_epoll(self, uint32_t events):
-        cdef Core core = self.core
-        cdef ssize_t n
         cdef int err
         cdef unsigned int errlen
         if self.closed:
@@ -1461,7 +1512,7 @@ cdef class Transport:
                     # reset behind it: park the fd until resume_reading()
                     # registers it again — unless pollout is still active.
                     if not self.pollout:
-                        epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
+                        epoll_ctl(self.core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
                         self.in_epoll = False
                     if self.wwaiter is not None and self.wwaiter_writable:
                         # sendfile waits for "writable": let it meet the
@@ -1469,24 +1520,37 @@ cdef class Transport:
                         self.pollout = False
                         self._wake_wwaiter()
                 return
-            # A BufferedProtocol with a buffer of a useful size: read straight
-            # into it, and again as long as it comes back full (another turn
-            # of the loop per buffer costs more than the read), but not so
-            # often that one busy connection holds up the others.
-            if self.buffered and self.tls_proto is None:
-                if self._recv_into_protocol():
-                    return
-                # Small protocol buffer (< 16 KiB): read up to SCRATCH_SIZE in
-                # one recv and hand it over in pieces.
-            # MSG_DONTWAIT: never block the loop, even if someone made the
-            # socket blocking behind the transport's back.
-            n = c_recv(self.fd, core.scratch, SCRATCH_SIZE, MSG_DONTWAIT)
-            if n > 0:
-                self._deliver(core.scratch, n)
-            elif n == 0:
-                self._on_eof()
-            elif errno != EAGAIN and errno != EINTR:
-                self._fatal_error(os_error(errno), "Fatal read error on socket transport")
+            self._read_ready()
+
+    @cython.final
+    cdef Py_ssize_t _read_ready(self) except -1:
+        """The socket has input: read it with recv(). Returns how much."""
+        cdef Py_ssize_t n
+        # A BufferedProtocol with a buffer of a useful size: read straight
+        # into it, and again as long as it comes back full (another turn
+        # of the loop per buffer costs more than the read), but not so
+        # often that one busy connection holds up the others.
+        if self.buffered and self.tls_proto is None:
+            n = self._recv_into_protocol()
+            if n >= 0:
+                return n
+            # Small protocol buffer (< 16 KiB): read up to SCRATCH_SIZE in
+            # one recv and hand it over in pieces.
+        if self.core.scratch == NULL:
+            self.core.scratch = <char *>malloc(SCRATCH_SIZE)
+            if self.core.scratch == NULL:
+                raise MemoryError()
+        # MSG_DONTWAIT: never block the loop, even if someone made the
+        # socket blocking behind the transport's back.
+        n = c_recv(self.fd, self.core.scratch, SCRATCH_SIZE, MSG_DONTWAIT)
+        if n > 0:
+            self._deliver(self.core.scratch, n)
+            return n
+        if n == 0:
+            self._on_eof()
+        elif errno != EAGAIN and errno != EINTR:
+            self._fatal_error(os_error(errno), "Fatal read error on socket transport")
+        return 0
 
     cdef _drained(self):
         """Some output left the buffer: finish a close, resume the protocol."""
@@ -2510,6 +2574,7 @@ cdef class Core:
                 t = <Transport>obj
                 t.ops = 0
                 t.recv_armed = False
+                t.rpoll_armed = False
                 t.cancel_sent = False
                 t.wpoll_armed = False
                 t.hup_armed = False
@@ -3083,7 +3148,7 @@ cdef class Core:
                 self.completions += 1
                 count += 1
                 op = <int>(ud & OP_MASK)
-                if op == OP_RECV or op == OP_SEND or op == OP_WRITABLE or op == OP_HUP:
+                if op == OP_RECV or op == OP_SEND or op == OP_WRITABLE or op == OP_HUP or op == OP_READABLE:
                     t = <Transport><void *><uintptr_t>(ud & ~<uint64_t>OP_MASK)
                     ctx = <PyObject *>t.ctx if t.ctx is not None else NULL
                     if ctx != entered:
@@ -3103,6 +3168,8 @@ cdef class Core:
                         t._on_send(res)
                     elif op == OP_HUP:
                         t._on_hup(res)
+                    elif op == OP_READABLE:
+                        t._on_readable()
                     else:
                         t._on_writable()
                     if debug:

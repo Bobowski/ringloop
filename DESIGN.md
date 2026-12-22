@@ -58,7 +58,8 @@ asyncio classes directly.
   kernel fails ring setup and gets epoll. Receives are one multishot `RECV` per
   connection drawing from a shared ring of 256 x 16 KiB buffers (4 MiB of
   address space, resident only as far as it is used; the count is a memory
-  choice, not a kernel limit). Sends are
+  choice, not a kernel limit); a stream of data is read differently (see
+  "Bulk input leaves the multishot recv"). Sends are
   `SEND` with `MSG_WAITALL` from a buffer the transport owns until the
   completion arrives. Accept is one request per connection (see "Accept is
   inline").
@@ -245,6 +246,16 @@ thread runs it, the thread calling into it. That thread is the loop's
   while it is busy and the others idle. A one-shot accept that is queued
   again after each connection goes to the back of that queue, and the
   kernel deals the connections round. It costs one request per connection.
+- **Bulk input leaves the multishot recv.** Under io_uring, one enter can
+  hand over all 256 receive buffers of a stream: 4 MiB that have left the
+  cache by the time they are copied into the protocol's buffer, and that pile
+  up when the protocol pauses. Uploads cost 1.5 to 3.5 times what they cost
+  under epoll. So after four full buffers in a row the recv is cancelled, and
+  the connection waits with a one-shot `POLL_ADD` and reads with the code of
+  the epoll backend (straight into a `BufferedProtocol`'s buffer, else through
+  the scratch buffer). After 16 small reads in a row it goes back; that many,
+  so that a connection which mixes uploads and small requests does not change
+  each time. Only one of the two is ever armed, which keeps the order.
 - **`pause_reading()` is lazy under io_uring.** The multishot recv stays
   armed, so a pause that ends within the same turn costs nothing. If data
   does arrive while paused it is kept, and only then is the recv cancelled
@@ -332,8 +343,7 @@ thread runs it, the thread calling into it. That thread is the loop's
   frees the buffer ring).
 - Pipes, subprocesses and UDP are correct but not accelerated.
 - Not done: zero-copy send, registered file descriptors, and, on io_uring,
-  large writes by reference and reads straight into a `BufferedProtocol`'s
-  buffer (epoll does both; bulk transfers are where uvloop is ahead).
+  large writes by reference (epoll does that).
 - The engine is Linux only. Elsewhere `ringloop.run()` and
   `new_event_loop()` use asyncio's loop (`ringloop.NATIVE` is false).
 - `Handle.cancel()` from another thread does not wait for a callback that is
