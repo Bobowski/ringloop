@@ -195,7 +195,7 @@ async def transport_pingpong(loop, n=50_000, clients=16):
     for transport in transports:
         transport.abort()
     server.close()
-    if hasattr(server, "abort_clients"):  # asyncio 3.13+, ringloop; not uvloop
+    if hasattr(server, "abort_clients"):  # not uvloop
         server.abort_clients()
     await server.wait_closed()
     return n

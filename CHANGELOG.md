@@ -78,6 +78,9 @@ what the right behaviour is (`results/2026-12-22-audit/`).
 
 Changes:
 
+- Python 3.14 or newer. On 3.12 and 3.13 pip keeps installing 1.1.0, which
+  has none of the fixes above: set `RINGLOOP_BACKEND=epoll` there to avoid
+  the memory problem under "Security".
 - epoll: `resume_writing()` is called at the low-water mark, not at zero.
 - `write_eof()` during `loop.sendfile()` raises instead of cutting the file
   short.

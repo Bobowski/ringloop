@@ -295,11 +295,11 @@ def test_unix_server_removes_its_socket_file(backend, tmp_path):
         server.close()
         await server.wait_closed()
         assert not os.path.exists(path)
-        # The default is asyncio's of the running version: 3.12 never removes it.
+        # The default, as under asyncio.
         server = await loop.create_unix_server(Recorder, path)
         server.close()
         await server.wait_closed()
-        assert os.path.exists(path) == (sys.version_info < (3, 13))
+        assert not os.path.exists(path)
         # cleanup_socket=False leaves it; so does a file that was replaced.
         server = await loop.create_unix_server(Recorder, path, cleanup_socket=False)
         server.close()

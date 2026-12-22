@@ -56,7 +56,6 @@ import logging
 import os
 import reprlib
 import ssl
-import sys
 import traceback
 import socket as _socket
 from asyncio.trsock import TransportSocket
@@ -332,7 +331,6 @@ DEF MAX_COMPLETIONS = 4096
 DEF MAX_WAIT = 1e6           # seconds; a longer wait is cut into pieces
 
 cdef object BufferedProtocol = asyncio.BufferedProtocol
-cdef bint _PY314 = sys.version_info >= (3, 14)
 cdef object copy_context = contextvars.copy_context
 cdef object _MISSING = object()
 cdef object _STREAM = _socket.SOCK_STREAM, _DGRAM = _socket.SOCK_DGRAM
@@ -4050,27 +4048,13 @@ cdef class LoopCore:
         # asyncio.Task is looked up on every call: programs and test suites
         # replace the class (nest_asyncio, CPython's pure-Python task tests).
         cdef object factory = self._task_factory
-        cdef object task
         if ll_load_int(&self._closed):
             raise RuntimeError("Event loop is closed")
-        if factory is None:
-            if not kwargs:
-                task = asyncio.Task(coro, loop=self)
-            else:
-                task = asyncio.Task(coro, loop=self, **kwargs)
-        elif _PY314:
-            task = factory(self, coro, **kwargs)
-        else:
-            name = kwargs.pop("name", None)
-            if kwargs.get("context") is None:
-                kwargs.pop("context", None)
-            task = factory(self, coro, **kwargs)
-            if name is not None:
-                try:
-                    task.set_name(name)
-                except AttributeError:
-                    pass
-        return task
+        if factory is not None:
+            return factory(self, coro, **kwargs)
+        if kwargs:
+            return asyncio.Task(coro, loop=self, **kwargs)
+        return asyncio.Task(coro, loop=self)
 
     def set_task_factory(self, factory):
         if factory is not None and not callable(factory):

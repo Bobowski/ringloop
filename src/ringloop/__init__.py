@@ -54,7 +54,7 @@ def new_event_loop(*, backend: str | None = None) -> asyncio.AbstractEventLoop:
     if not NATIVE:
         if backend is not None:
             raise ValueError(f"the {backend!r} backend needs Linux")
-        return asyncio.EventLoop() if hasattr(asyncio, "EventLoop") else asyncio.new_event_loop()
+        return asyncio.EventLoop()
     return Loop(backend=backend)
 
 
@@ -87,6 +87,5 @@ def install() -> None:
     class EventLoopPolicy(base):
         _loop_factory = Loop
 
-    # 3.14 and 3.15 deprecate the public setter; the private one is the same.
-    setter = getattr(events, "_set_event_loop_policy", None) or events.set_event_loop_policy
-    setter(EventLoopPolicy())
+    # The public setter is the same with a DeprecationWarning.
+    events._set_event_loop_policy(EventLoopPolicy())

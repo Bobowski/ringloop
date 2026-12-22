@@ -43,12 +43,12 @@ _orphaned_wakeup_sockets = []  # see Loop._close_signal_socket
 
 # Every loop of the process, for the fork hook below. Plain weakrefs (no
 # weakref callbacks) avoid GC mutating the container during fork().
-_loops: list[weakref.ref["Loop"]] = []
+_loops: list[weakref.ref[Loop]] = []
 _loops_lock = threading.Lock()
-_fork_locked: list["Loop"] = []
+_fork_locked: list[Loop] = []
 
 
-def _register_loop(loop: "Loop") -> None:
+def _register_loop(loop: Loop) -> None:
     ref = weakref.ref(loop)
     with _loops_lock:
         if len(_loops) >= 64:
@@ -58,9 +58,9 @@ def _register_loop(loop: "Loop") -> None:
 
 def _before_fork() -> None:
     _loops_lock.acquire()
-    locked: list["Loop"] = []
+    locked: list[Loop] = []
     try:
-        alive: list[weakref.ref["Loop"]] = []
+        alive: list[weakref.ref[Loop]] = []
         for ref in _loops:
             loop = ref()
             if loop is not None:
@@ -235,7 +235,7 @@ class Server(asyncio.AbstractServer):
         except asyncio.CancelledError:
             try:
                 self.close()
-                self.close_clients()  # as current asyncio: do not wait for idle clients
+                self.close_clients()  # as asyncio: do not wait for idle clients
                 await self.wait_closed()
             finally:
                 raise
@@ -1167,7 +1167,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
     async def create_unix_server(
             self, protocol_factory, path=None, *, sock=None, backlog=100, ssl=None,
             ssl_handshake_timeout=None, ssl_shutdown_timeout=None,
-            start_serving=True, cleanup_socket=sys.version_info >= (3, 13)):
+            start_serving=True, cleanup_socket=True):
         if isinstance(ssl, bool):
             raise TypeError("ssl argument must be an SSLContext or None")
         _check_ssl_args(ssl, ssl_handshake_timeout, ssl_shutdown_timeout)

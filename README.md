@@ -17,7 +17,7 @@ ringloop.run(main())                      # like asyncio.run(main())
 pip install ringloop        # or: uv add ringloop
 ```
 
-- Python 3.12 or newer, including the free-threaded builds (3.14t and newer).
+- Python 3.14 or newer, including the free-threaded builds.
 - Linux, x86-64 or aarch64, for the engine. io_uring needs Linux 6.1; an older
   kernel, or a container whose seccomp policy refuses io_uring (the defaults
   of Docker and Podman do), gets the epoll backend automatically. `python -m

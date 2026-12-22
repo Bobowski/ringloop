@@ -54,6 +54,7 @@ class Core:
         waiter: asyncio.Future[None] | None,
         extra: dict[str, Any] | None,
         server: Any,
+        passed: bool = True,
     ) -> Transport: ...
     def listen(
         self,

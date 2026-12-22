@@ -13,8 +13,8 @@ own loop classes (selector mocks, private attributes) cannot apply to another
 loop; `conformance/cpython_skips.txt` lists each with its reason.
 
 A line of that file is `pattern: reason`; the pattern is matched (fnmatch)
-against `module.Class.test_name`. `[3.12,3.13] pattern: reason` applies to
-those CPython versions only, `[3.14+] pattern: reason` to 3.14 and newer.
+against `module.Class.test_name`. `[3.15] pattern: reason` applies to that
+CPython version only.
 
 The exit status is 0 when every test that is not listed passed and (in a
 full run) every entry of the list matched a test.
@@ -43,13 +43,8 @@ MODULES = [
 ]
 
 
-def _version_matches(spec):
-    major, minor = spec.rstrip("+").split(".")
-    wanted = (int(major), int(minor))
-    return sys.version_info[:2] >= wanted if spec.endswith("+") else sys.version_info[:2] == wanted
-
-
 def read_skips(path):
+    running = "{}.{}".format(*sys.version_info)
     skips = {}
     with open(path) as f:
         for line in f:
@@ -57,10 +52,8 @@ def read_skips(path):
             if not line:
                 continue
             if line.startswith("["):
-                # "[3.12,3.13] pattern: reason": those versions only;
-                # "[3.14+]": that version and newer.
-                versions, _, line = line[1:].partition("]")
-                if not any(_version_matches(v.strip()) for v in versions.split(",")):
+                version, _, line = line[1:].partition("]")
+                if version != running:
                     continue
             pattern, _, reason = line.partition(":")
             skips[pattern.strip()] = reason.strip()
