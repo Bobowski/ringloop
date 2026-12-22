@@ -2372,7 +2372,7 @@ cdef class DatagramIO:
         cdef sockaddr_in6 raw
         cdef socklen_t raw_len = sizeof(raw)
         cdef char *buf = self.core._scratch()
-        cdef ssize_t n = c_recvfrom(self.fd, buf, SCRATCH_SIZE, MSG_DONTWAIT, &raw, &raw_len)
+        cdef ssize_t n = c_recvfrom(self.fd, buf, SCRATCH_SIZE, MSG_DONTWAIT, <sockaddr *>&raw, &raw_len)
         if n < 0:
             if errno == EAGAIN or errno == EINTR:
                 return None
@@ -2406,7 +2406,7 @@ cdef class DatagramIO:
             else:
                 return False
             n = c_sendto(self.fd, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data), MSG_NOSIGNAL | MSG_DONTWAIT,
-                         raw, raw_len)
+                         <const sockaddr *>raw, raw_len)
         if n < 0:
             if errno == EAGAIN or errno == EINTR:
                 return False

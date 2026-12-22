@@ -6,6 +6,11 @@ The versions follow semantic versioning. The public interface is what
 `python -m ringloop` and `ringloop.pytest_plugin`. Everything else,
 `ringloop._core` included, can change in any release.
 
+## 1.2.1
+
+- 1.2.0 did not compile against musl (Alpine Linux), so no package of it was
+  published. Nothing else differs.
+
 ## 1.2.0
 
 Security (the first two are fixed in 1.1.1 as well):

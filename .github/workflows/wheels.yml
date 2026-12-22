@@ -6,9 +6,13 @@ on:
   workflow_dispatch:
   release:
     types: [published]
-  # Also whenever the packaging changes, so that a release does not find out.
+  # Also whenever the packaging or the engine changes, so that a release does
+  # not find out: only these builds compile against musl.
   pull_request:
-    paths: [pyproject.toml, setup.py, MANIFEST.in, src/ringloop/ll_abi.h, src/ringloop/ll_uring.h, .github/workflows/wheels.yml]
+    paths: [pyproject.toml, setup.py, MANIFEST.in, "src/ringloop/*.h", "src/ringloop/*.p*", .github/workflows/wheels.yml]
+  push:
+    branches: [main]
+    paths: [pyproject.toml, setup.py, MANIFEST.in, "src/ringloop/*.h", "src/ringloop/*.p*", .github/workflows/wheels.yml]
 
 jobs:
   sdist:
