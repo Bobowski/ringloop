@@ -822,7 +822,6 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
     def _close_socket(self):
         sock, self._sock = self._sock, None
         let_go_socket(sock)
-        sock.close()
 
     def __repr__(self):
         return _describe(self, self._fileno, self._sock is None)

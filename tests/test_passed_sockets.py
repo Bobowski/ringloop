@@ -10,7 +10,12 @@ import socket
 import pytest
 
 from .test_bulk_input import tcp_pair
-from .test_loop import HOST, Recorder, backend, run, settle  # noqa: F401  (fixture)
+from .test_loop import HOST, Recorder, backend, run, settle, tls  # noqa: F401  (fixtures)
+
+
+class Echo(Recorder):
+    def data_received(self, data):
+        self.transport.write(data)
 
 
 def is_open(fd):
@@ -67,6 +72,49 @@ def test_stream(backend, kind, end):
         assert ours._io_refs == 0
         for sock in (peer, other, other_peer):
             sock.close()
+
+    run(main(), backend)
+
+
+def test_tls(backend, tls):  # noqa: F811
+    async def main():
+        loop = asyncio.get_running_loop()
+        server = await loop.create_server(Echo, HOST, 0, ssl=tls[0])
+        ours = socket.create_connection(server.sockets[0].getsockname())
+        number = ours.fileno()
+        transport, protocol = await loop.create_connection(
+            Recorder, sock=ours, ssl=tls[1], server_hostname="localhost")
+        ours.close()
+        other = socket.socketpair()
+        assert number not in [sock.fileno() for sock in other]
+        transport.write(b"for the server")
+        async with asyncio.timeout(10):
+            while protocol.data != b"for the server":
+                await asyncio.sleep(0.001)
+        transport.close()
+        await protocol.lost
+        await settle()
+        assert not is_open(number)
+        assert ours._io_refs == 0
+        server.close()
+        for sock in other:
+            sock.close()
+
+    run(main(), backend)
+
+
+def test_makefile_still_counts(backend):
+    async def main():
+        ours, peer = stream_pair("unix")
+        number = ours.fileno()
+        with ours.makefile("rb"):
+            transport, protocol = await open_stream("unix", ours)
+            transport.close()
+            await protocol.lost
+            await settle()
+            assert is_open(number)
+        assert not is_open(number)
+        peer.close()
 
     run(main(), backend)
 
@@ -153,17 +201,22 @@ def test_nothing_is_held_after_a_failure(backend):
     class NoProtocol:
         pass
 
+    class HalfAProtocol:
+        def data_received(self, data):
+            pass
+
     def broken():
         raise ZeroDivisionError
 
     async def main():
         loop = asyncio.get_running_loop()
-        for factory in (broken, NoProtocol):
+        for factory in (broken, NoProtocol, HalfAProtocol):
             ours, peer = stream_pair("unix")
             number = ours.fileno()
             with pytest.raises((ZeroDivisionError, AttributeError)):
                 await loop.create_connection(factory, sock=ours)
             assert not is_open(number)
+            assert loop._core.live_count() == 0
             peer.close()
         ours, peer = stream_pair("unix")
         number = ours.fileno()

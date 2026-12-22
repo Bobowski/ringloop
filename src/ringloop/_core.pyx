@@ -494,11 +494,15 @@ cpdef hold_socket(object sock):
             sock._io_refs += 1
 
 
-cpdef let_go_socket(object sock):
-    """Undo hold_socket(); closes the socket if the program has meanwhile."""
+cpdef let_go_socket(object sock, bint close=True):
+    """Undo hold_socket() and close the socket. `close=False`: only if the
+    program has closed it meanwhile."""
     if isinstance(sock, _socket.socket):
         with cython.critical_section(sock):
-            sock._decref_socketios()
+            sock._io_refs -= 1
+            close = close or sock._closed
+    if close:
+        sock.close()
 
 
 cdef class Transport:
@@ -1883,7 +1887,8 @@ cdef class Transport:
                 if self.sock_held:
                     self.sock_held = False
                     let_go_socket(sock)
-                sock.close()
+                else:
+                    sock.close()
             except OSError:
                 pass
         elif fd >= 0:
@@ -2204,7 +2209,6 @@ cdef class Listener:
     cdef _close(self):
         """Stop accepting and close the listening socket."""
         cdef Core core = self.core
-        cdef object sock = self.sock
         if self.closed:
             return
         self.closed = True
@@ -2217,8 +2221,7 @@ cdef class Listener:
             # cancel (and everything queued before it) to the kernel now, so
             # the address is free as soon as the socket is closed.
             if ll_submit_all(&core.ring) == 0:
-                self._let_go()
-                sock.close()
+                self._let_go(True)
             else:
                 # The kernel has not taken every queued request (this is not
                 # the ring's thread, or completions overflowed), and one may
@@ -2229,27 +2232,20 @@ cdef class Listener:
         if not core.uring and self.armed and core.epfd >= 0:
             epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
         self.armed = False
-        self._let_go()
-        try:
-            sock.close()
-        except OSError:
-            pass
+        self._let_go(True)
         self._release()
 
-    cdef _let_go(self):
+    cdef _let_go(self, bint close):
         if self.sock_held:
             self.sock_held = False
             try:
-                let_go_socket(self.sock)
+                let_go_socket(self.sock, close)
             except OSError:
                 pass
 
     cdef _release(self):
         """No request names the descriptor any more: forget the listener."""
-        self._let_go()
-        if self.close_late:
-            self.close_late = False
-            self.sock.close()
+        self._let_go(self.close_late)
         self.sock = None
         self.ctx = None
         self.core.live.discard(self)
@@ -3144,16 +3140,17 @@ cdef class Core:
 
     # -- factories -----------------------------------------------------------
 
-    def make_transport(self, sock, protocol, waiter, extra, server):
+    def make_transport(self, sock, protocol, waiter, extra, server, bint passed=True):
         """A transport over a connected socket. `connection_made`, then the
-        first read, then the waiter: the order asyncio uses."""
+        first read, then the waiter: the order asyncio uses. `passed`: the
+        program knows the socket and might close it (see hold_socket)."""
         cdef Transport t
         cdef int fd
         cdef int one = 1
         cdef sockaddr_storage peer
         cdef socklen_t peer_len = sizeof(peer)
         if not owned(self):
-            return self._claimed_call(Core.make_transport, (self, sock, protocol, waiter, extra, server))
+            return self._claimed_call(Core.make_transport, (self, sock, protocol, waiter, extra, server, passed))
         if self.closed:
             raise RuntimeError("Event loop is closed")
         fd = sock.fileno()
@@ -3169,11 +3166,13 @@ cdef class Core:
             # object for its family and type costs more than the call.)
             c_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))
         ctx = copy_context()
+        made = protocol.connection_made  # asked first: a failure must leave nothing behind
         t._init(self, fd, sock, protocol, dict(extra) if extra else None, server, ctx)
-        hold_socket(sock)
-        t.sock_held = True
+        if passed:
+            hold_socket(sock)
+            t.sock_held = True
         loop = self.loop
-        loop.call_soon(protocol.connection_made, t, context=ctx)
+        loop.call_soon(made, t, context=ctx)
         if waiter is None:
             loop.call_soon(t._start_reading, context=ctx)
         else:
