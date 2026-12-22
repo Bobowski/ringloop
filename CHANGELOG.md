@@ -6,22 +6,21 @@ The versions follow semantic versioning. The public interface is what
 `python -m ringloop` and `ringloop.pytest_plugin`. Everything else,
 `ringloop._core` included, can change in any release.
 
-## Unreleased
+## 1.2.0
 
-Security:
+Security (the first two are fixed in 1.1.1 as well):
 
 - io_uring: a connection's input could pile up in the server's memory without
   limit. It takes an application with ordinary flow control (pause in
   `data_received()`, resume a turn later, as uvicorn does with a request body)
   and a client that sends faster than the application reads: one plain upload
-  to uvicorn grew 1.1.0 by several hundred MiB in four seconds. The epoll
-  backend was never affected.
+  to uvicorn grew 1.1.0 by several hundred MiB in four seconds.
 - TLS, both backends: the same with an `asyncio.BufferedProtocol` that pauses
   after a buffer and resumes later. Protocols with `data_received()` and
   streams were not affected.
 - TLS, both backends, any application: a client that kept asking for a
   renegotiation (TLS 1.2) or a KeyUpdate (TLS 1.3) and never read made the
-  server keep every answer (in asyncio until Python 3.15.3: gh-160499).
+  server keep every answer. asyncio had the same problem (gh-160499).
 - A host name with a NUL is refused (`ValueError`), as under asyncio. The
   resolver used the part before the NUL: `"127.0.0.1\0.example.org"` led to
   127.0.0.1.
@@ -83,7 +82,13 @@ what the right behaviour is (`results/2026-12-22-audit/`).
   `add_signal_handler()` call instead of its own.
 - TLS: `pause_reading()` after `close()` kept the connection until the
   shutdown timeout, and `connection_lost()` got a `TimeoutError`.
-- A child forked from a protocol callback could run a timer of its parent.
+- A child forked from a protocol callback could run a timer of its parent, and
+  one forked in `get_buffer()`, a protocol factory or `resume_writing()` could
+  crash.
+- `remove_reader()` / `remove_writer()`: a finalizer that they ran and that
+  watched the same descriptor again could lose that watch.
+- Free-threaded builds: `get_protocol()` or `get_extra_info()` on another
+  thread during `loop.close()` could crash the process.
 - A second stream transport on the same socket is refused, as under asyncio. On
   epoll the first one heard nothing more after the second had closed.
 - Subprocesses: when the program (or `SIGCHLD` set to be ignored) had taken a
@@ -102,9 +107,7 @@ what the right behaviour is (`results/2026-12-22-audit/`).
 
 Changes:
 
-- Python 3.14 or newer. On 3.12 and 3.13 pip keeps installing 1.1.0, which
-  has none of the fixes above: set `RINGLOOP_BACKEND=epoll` there to avoid
-  the memory problem under "Security".
+- Python 3.14 or newer. On 3.12 and 3.13 pip installs the latest 1.1 release.
 - epoll: `resume_writing()` is called at the low-water mark, not at zero.
 - `write_eof()` during `loop.sendfile()` raises instead of cutting the file
   short.
@@ -140,6 +143,26 @@ Speed:
   (of 11), up to 5 % of its CPU time.
 - UDP: a datagram there and back costs a third of the instructions and two
   thirds of the CPU time; that is now less than under uvloop.
+
+## 1.1.1
+
+Security:
+
+- A connection's input could pile up in the server's memory without limit, so
+  a remote client that sends faster than the application reads could exhaust
+  it. All versions before this one are affected. It takes an application that
+  pauses reading, as flow control does, in one of two forms:
+  - io_uring: a protocol that pauses in `data_received()` and resumes a turn
+    later, as uvicorn does with a request body. One plain upload to uvicorn
+    grew the process by several hundred MiB in four seconds.
+  - TLS, on both backends: an `asyncio.BufferedProtocol` that pauses after a
+    buffer and resumes later. Protocols with `data_received()` and streams
+    are not affected.
+
+Fixed:
+
+- TLS: an end of input no longer overtakes input that such a protocol has not
+  taken yet (the rest was lost).
 
 ## 1.1.0
 
