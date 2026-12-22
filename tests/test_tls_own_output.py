@@ -115,8 +115,8 @@ async def ask(peer, protocol):
     return sent, kept
 
 
-async def read_answers(peer, count, more=b""):
-    """Read `count` answers, sending what is left of the questions and `more`."""
+async def read_answers(peer, count, more):
+    """Read `count` answers while sending `more`."""
     loop = asyncio.get_running_loop()
     task = loop.create_task(loop.sock_sendall(peer, more))
     got = 0
@@ -157,17 +157,57 @@ def test_answers_that_the_peer_does_not_read_are_bounded(backend, protocol, mean
     run(main(), backend)
 
 
-def test_output_of_the_program_does_not_stop_reading(backend):
-    # Two peers that both write everything before they read would wait for each other.
+@pytest.mark.parametrize("asked_before", [0, 200_000])
+def test_output_of_the_program_does_not_stop_reading(backend, asked_before):
+    # Two peers that both write everything before they read would wait for each
+    # other. Answers that the peer has read (over hours, say) are forgotten.
     async def main():
         loop = asyncio.get_running_loop()
         server, peer = await connected()
+        for _ in range(asked_before // 1000):
+            await read_answers(peer, 1000, b"?" * 1000)
+        assert "pause" not in server.events
         server.transport.write(b"w" * ASKED)
+        await settle()
+        assert "pause" in server.events
         await asyncio.wait_for(loop.sock_sendall(peer, b"?" + b"r" * ASKED), 20)
         while len(server.data) < ASKED:
             await asyncio.sleep(0.01)
         server.transport.abort()
         peer.close()
+
+    run(main(), backend)
+
+
+def test_answers_of_tls_in_tls_are_bounded(backend, tls):  # noqa: F811
+    server_context, client_context = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        ours, theirs = socket.socketpair()
+        theirs.settimeout(1)
+        kept = 0
+
+        def ask():
+            peer = client_context.wrap_socket(theirs, server_hostname="localhost")
+            assert peer.recv(2) == b"go"
+            try:
+                for _ in range(ASKED // 16384):
+                    peer.sendall(b"?" * 16384)
+            except TimeoutError:
+                pass  # the server has stopped reading
+
+        asking = loop.run_in_executor(None, ask)
+        transport, protocol = await loop.connect_accepted_socket(Recorder, ours, ssl=server_context)
+        transport = await loop.start_tls(transport, protocol, Context(ssl.PROTOCOL_TLS_SERVER), server_side=True)
+        transport.write(b"go")
+        while not asking.done():
+            await asyncio.sleep(0.01)
+            kept = max(kept, transport.get_write_buffer_size())
+        await asking
+        assert 65536 < kept < KEPT
+        transport.abort()
+        theirs.close()
 
     run(main(), backend)
 

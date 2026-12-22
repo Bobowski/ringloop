@@ -45,7 +45,7 @@ cdef class SSLTransport:
     cdef double _handshake_timeout
     cdef double _shutdown_timeout
     cdef Py_ssize_t _backlog_size
-    cdef Py_ssize_t _own_output      # bytes OpenSSL wrote by itself since the peer last took all, see _flush_own()
+    cdef Py_ssize_t _own_output      # see _flush_own()
     cdef Py_ssize_t _high
     cdef Py_ssize_t _low
     cdef int _state
@@ -567,13 +567,16 @@ cdef class SSLTransport:
         """Send what OpenSSL wrote by itself while it read (a TLS 1.2 peer that
         asks for a renegotiation gets an alert each time). The peer decides how
         much that is, and the application knows nothing of it: while the peer
-        does not take it, nothing more is read. What the application wrote does
-        not count, or two peers that both write before they read would wait for
-        each other."""
-        self._own_output += self._outgoing.pending
+        does not take it, nothing more is read. It counts only from
+        pause_writing() to resume_writing(), and what the application wrote
+        does not count, or two peers that both write before they read would
+        wait for each other."""
+        cdef Py_ssize_t n = self._outgoing.pending
         self._flush()
-        if (self._own_output > HIGH_WATER and not self._own_held and self._raw is not None
-                and getattr(self._raw, "_protocol_paused", False)):
+        if self._state != _TLS_OPEN or not getattr(self._raw, "_protocol_paused", False):
+            return
+        self._own_output += n
+        if self._own_output > HIGH_WATER and not self._own_held:
             self._own_held = True   # until resume_writing()
             self._raw.pause_reading()
 
