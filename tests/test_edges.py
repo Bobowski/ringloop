@@ -132,3 +132,16 @@ def test_a_transport_on_a_listening_socket_is_refused(backend):
             await asyncio.wait_for(protocol.lost, 5)
 
     run(main(), backend)
+
+
+# -- Happy Eyeballs ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("all_errors", [False, True])
+def test_a_race_that_ends_without_an_oserror(backend, all_errors):
+    async def main():
+        with pytest.raises(TimeoutError, match="create_connection failed"):
+            await asyncio.get_running_loop().create_connection(
+                Recorder, HOST, 70000, happy_eyeballs_delay=0.1, all_errors=all_errors)
+
+    run(main(), backend)

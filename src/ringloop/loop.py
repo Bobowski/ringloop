@@ -988,6 +988,10 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                         [functools.partial(attempt, info) for info in infos],
                         happy_eyeballs_delay, loop=self)
                 if sock is None:
+                    if not errors:
+                        # Every attempt of the race failed with something else
+                        # than an OSError, which the race does not hand on.
+                        raise TimeoutError("create_connection failed")
                     if all_errors:
                         raise ExceptionGroup("create_connection failed", errors)
                     if len(errors) == 1:
