@@ -1,6 +1,7 @@
 """Where callbacks run, and what is left when one of them raises."""
 
 import asyncio
+import contextlib
 import contextvars
 import os
 import signal
@@ -236,6 +237,71 @@ def test_nothing_scheduled_runs_in_a_forked_child(backend):
     _, status = os.waitpid(pids[0], 0)
     assert os.waitstatus_to_exitcode(status) == 0
     assert ran == ["call_soon", "timer"]
+    peer.close()
+    loop.close()
+
+
+@pytest.mark.parametrize("where", ["factory", "get_buffer", "resume_writing"])
+def test_a_child_forked_in_a_callback_returns_from_it(backend, where):
+    # The child's loop is closed and its receive buffers are gone: what called
+    # the callback must not touch them any more.
+    if where == "resume_writing" and backend == "epoll":
+        pytest.skip("under epoll the last flush has no protocol to resume")
+    parent = os.getpid()
+    pids = []
+
+    def fork(place):
+        if place == where and not pids:
+            pids.append(os.fork())
+
+    class Protocol(asyncio.BufferedProtocol):
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def get_buffer(self, sizehint):
+            fork("get_buffer")
+            return bytearray(100)
+
+        def buffer_updated(self, nbytes):
+            loop.stop()
+
+        def resume_writing(self):
+            fork("resume_writing")
+
+    def factory():
+        fork("factory")
+        return Protocol()
+
+    def fill_and_empty(transport, peer):
+        # Leaves resume_writing() to the flush after the last turn.
+        transport.set_write_buffer_limits(1000, 1000)
+        transport.write(b"x" * 1_000_000)
+        while transport.get_write_buffer_size() > 1000:
+            with contextlib.suppress(BlockingIOError):
+                while peer.recv(1 << 20):
+                    pass
+            transport.write(b"y")
+        loop.stop()
+
+    loop = ringloop.new_event_loop(backend=backend)
+    try:
+        server = loop.run_until_complete(loop.create_server(factory, HOST, 0))
+        peer = socket.create_connection(server.sockets[0].getsockname())
+        if where == "resume_writing":
+            ours, theirs = socket.socketpair()
+            theirs.setblocking(False)
+            transport, _ = loop.run_until_complete(loop.create_connection(Protocol, sock=ours))
+            loop.call_soon(fill_and_empty, transport, theirs)
+            loop.run_forever()
+        else:
+            peer.sendall(b"hello")
+            loop.run_forever()
+    finally:
+        if os.getpid() != parent:
+            os._exit(0)
+    _, status = os.waitpid(pids[0], 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    server.close()
     peer.close()
     loop.close()
 

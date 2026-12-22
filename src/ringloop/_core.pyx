@@ -935,6 +935,8 @@ cdef class Transport:
                             self.p_data_received(PyBytes_FromStringAndSize(p, n))
                         break
                     buf = self.p_get_buffer(-1)
+                    if self.closed:
+                        return  # get_buffer() forked, this is the child: `p` is unmapped
                     PyObject_GetBuffer(buf, &view, PyBUF_WRITABLE)
                     k = view.len if view.len < n else n
                     if k > 0:
@@ -2783,7 +2785,7 @@ cdef class Core:
         if self.closed or not self.ready:
             return
         self._flush_dirty()
-        if self.uring:
+        if self.uring and not self.closed:  # closed: resume_writing() forked, this is the child
             # The cancels of closed transports go to the kernel, their
             # completions come back, and the sockets close (_maybe_release).
             ll_submit_all(&self.ring)
@@ -3295,6 +3297,9 @@ cdef class Core:
             PyContext_Enter(ctx)
             try:
                 protocol = l.factory()
+                if self.closed:  # the factory forked, and this is the child
+                    c_close(fd)
+                    return
                 if l.sslcontext is not None:
                     tls = SSLTransport(
                         self.loop, protocol, l.sslcontext, None, True, None,
