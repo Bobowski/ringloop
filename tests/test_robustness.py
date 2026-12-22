@@ -28,6 +28,8 @@ def test_ctrl_c_interrupts_an_idle_loop(backend, mode):
     # signal before the "try".
     script = textwrap.dedent(f"""
         import asyncio, os, signal, threading, ringloop
+        # Ignored if the tests were started in the background by a script.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         def arm():
             threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
             threading.Timer(10, os._exit, (3,)).start()
