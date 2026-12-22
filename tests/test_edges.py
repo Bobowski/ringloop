@@ -38,3 +38,46 @@ def test_a_host_is_not_cut_at_a_nul(backend, host):
                     await attempt()
 
     run(main(), backend)
+
+
+# -- an SSLSocket ----------------------------------------------------------------
+
+
+def test_an_ssl_socket_is_refused(backend, tls):  # noqa: F811
+    # The loop would write to its descriptor, past the TLS layer: in the clear.
+    server_context, client_context = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+
+        def wrapped():
+            ours, peer = socket.socketpair()
+            sock = client_context.wrap_socket(ours, server_hostname="localhost", do_handshake_on_connect=False)
+            sock.setblocking(False)
+            return sock, peer
+
+        with open(__file__, "rb") as file:
+            for attempt in (
+                lambda sock: loop.create_connection(Recorder, sock=sock),
+                lambda sock: loop.create_unix_connection(Recorder, sock=sock),
+                lambda sock: loop.connect_accepted_socket(Recorder, sock),
+                lambda sock: loop.sock_recv(sock, 1),
+                lambda sock: loop.sock_recv_into(sock, bytearray(1)),
+                lambda sock: loop.sock_sendall(sock, b"x"),
+                lambda sock: loop.sock_accept(sock),
+                lambda sock: loop.sock_connect(sock, (HOST, 1)),
+                lambda sock: loop.sock_sendfile(sock, file),
+            ):
+                sock, peer = wrapped()
+                with sock, peer:
+                    with pytest.raises(TypeError, match="SSLSocket"):
+                        await attempt(sock)
+                    assert is_open(sock.fileno())  # still the program's
+                    peer.setblocking(False)
+                    with pytest.raises(BlockingIOError):
+                        peer.recv(1)
+        with server_context.wrap_socket(socket.create_server((HOST, 0)), server_side=True) as listener:
+            with pytest.raises(TypeError, match="SSLSocket"):
+                await loop.create_server(Recorder, sock=listener)
+
+    run(main(), backend)

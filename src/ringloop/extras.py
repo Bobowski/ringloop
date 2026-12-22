@@ -12,6 +12,7 @@ import errno
 import logging
 import os
 import socket
+import ssl
 import stat
 import subprocess
 import threading
@@ -1094,6 +1095,8 @@ class ExtrasMixin:
     # -- sendfile ------------------------------------------------------------
 
     async def sock_sendfile(self, sock, file, offset=0, count=None, *, fallback=True):
+        if isinstance(sock, ssl.SSLSocket):
+            raise TypeError("Socket cannot be of type SSLSocket")  # the file would go out in the clear
         if self._debug and sock.gettimeout() != 0:
             raise ValueError("the socket must be non-blocking")
         if sock.type != socket.SOCK_STREAM:
