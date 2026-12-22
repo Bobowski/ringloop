@@ -538,6 +538,42 @@ def test_tls_write_from_another_thread_is_refused_before_it_encrypts(backend, tl
     run(main(), backend)
 
 
+@pytest.mark.parametrize("all_due", [False, True])
+def test_dropping_a_cancelled_timer_may_set_another(backend, all_due):
+    # A timer cancelled on another thread stays in the heap until the loop
+    # drops it. What its context held goes then, and a finalizer may set a
+    # timer that comes before all others: none may be lost, none run twice.
+    kept = contextvars.ContextVar("kept")
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        ran, handles = [], []
+
+        class Session:
+            def __del__(self):
+                loop.call_at(0, ran.append, "cleanup")
+
+        for i in range(3):
+            context = contextvars.copy_context()
+            context.run(kept.set, Session())
+            handles.append(loop.call_later(0.05 + i / 1000, ran.append, "cancelled", context=context))
+        del context
+        for i in range(5):
+            loop.call_later(0.06 + i / 1000, ran.append, i)
+        if all_due:  # a live timer ahead of them, and a turn so long that all are due at once
+            loop.call_later(0.04, ran.append, "first")
+            loop.call_later(0.03, time.sleep, 0.1)
+        thread = threading.Thread(target=lambda: [handle.cancel() for handle in handles])
+        thread.start()
+        thread.join()
+        handles.clear()
+        await asyncio.sleep(0.3)
+        assert ran.count("cleanup") == 3
+        assert [x for x in ran if x != "cleanup"] == ["first"] * all_due + [0, 1, 2, 3, 4]
+
+    run(main(), backend)
+
+
 def test_timers_cancelled_from_other_threads_are_cleaned_up(backend):
     import gc
 

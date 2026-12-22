@@ -15,6 +15,7 @@ import threading
 import pytest
 
 import ringloop
+from ringloop.tls import SSLTransport
 
 from .test_loop import HOST, Recorder, backend, run, serve, tls  # noqa: F401  (fixtures)
 
@@ -215,6 +216,97 @@ def test_set_protocol_inside_buffer_updated_gives_the_rest_to_the_new_protocol(b
         await server.wait_closed()
 
     run(main(), backend)
+
+
+class RawTransport:
+    """What an SSLTransport writes to, without a socket."""
+
+    def __init__(self, bio):
+        self.write, self.closed = bio.write, False
+
+    def get_write_buffer_limits(self):
+        return 16384, 65536
+
+    def get_write_buffer_size(self):
+        return 0
+
+    def close(self):
+        self.closed = True
+
+    abort = close
+
+    def pause_reading(self):
+        pass
+
+    resume_reading = pause_reading
+
+
+@pytest.mark.parametrize("then", ["on", "plain", "pause", "close", "raise", "end"])
+def test_tls_protocols_that_take_turns_for_every_message(tls, then):
+    # A header protocol, a body protocol, a header protocol ...: how many
+    # messages one read holds is up to the peer.
+    server_ctx, client_ctx = tls
+    total, turn = 60_000, 30_000
+    payload = os.urandom(total)
+    got, rest = bytearray(), []
+
+    class Part(asyncio.BufferedProtocol):
+        def __init__(self, transport=None):
+            self.transport, self.buf = transport, bytearray(1)
+
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def get_buffer(self, sizehint):
+            if then == "raise" and len(got) == turn:
+                raise ZeroDivisionError
+            return self.buf
+
+        def buffer_updated(self, nbytes):
+            got.extend(self.buf[:nbytes])
+            last = len(got) == turn
+            self.transport.set_protocol(Plain() if then == "plain" and last else Part(self.transport))
+            if last and then == "pause":
+                self.transport.pause_reading()
+            elif last and then == "close":
+                self.transport.close()
+
+    class Plain(asyncio.Protocol):
+        def data_received(self, data):
+            rest.append(data)
+
+    async def main():
+        errors = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: errors.append(context.get("exception")))
+        to_client, to_server = ssl.MemoryBIO(), ssl.MemoryBIO()
+        client = client_ctx.wrap_bio(to_client, to_server, server_hostname="localhost")
+        raw = RawTransport(to_client)
+        server = SSLTransport(loop, Part(), server_ctx, server_side=True)
+        server.connection_made(raw)
+        for _ in range(3):
+            try:
+                client.do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+            server.data_received(to_server.read())
+        client.write(payload)
+        if then == "end":
+            with pytest.raises(ssl.SSLWantReadError):
+                client.unwrap()
+        server.data_received(to_server.read())
+        if then == "pause":
+            assert len(got) == turn and not errors
+            server.resume_reading()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        assert bytes(got) + b"".join(rest) == payload[:turn if then in ("close", "raise") else total]
+        assert len(got) == (total if then in ("on", "pause", "end") else turn)
+        assert [type(exc) for exc in errors] == ([ZeroDivisionError] if then == "raise" else [])
+        assert server.is_closing() == (then in ("close", "raise", "end"))
+        server.abort()
+
+    asyncio.run(main(), loop_factory=ringloop.new_event_loop)
 
 
 # -- the ends of connections ---------------------------------------------------------

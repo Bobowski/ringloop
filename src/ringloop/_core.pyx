@@ -1216,8 +1216,17 @@ cdef class Transport:
             return
         if self.cur.len > self.cur.off:
             self._maybe_pause_protocol()
-        if self.proto_paused and not self.lost_scheduled and self._buffered() <= self.low:
-            self._drained()
+        elif self.proto_paused:
+            self._resume_later()
+
+    cdef _resume_later(self):
+        """A write has emptied the buffer of a paused protocol. The flush at the
+        end of the turn calls resume_writing(). Not the write itself: what
+        resume_writing() writes would land between two write() calls of the
+        program, in the middle of a message."""
+        if not self.dirty:
+            self.dirty = True
+            self.core.dirty.append(self)
 
     cdef inline bint _should_direct_send(self, Py_ssize_t cur_avail, Py_ssize_t n) noexcept:
         cdef bint over_high = cur_avail > self.high or n > self.high - cur_avail
@@ -1376,11 +1385,7 @@ cdef class Transport:
                         self.core._give(&self.cur)
                     self._sync_buffered()
                     if self.proto_paused:
-                        # An earlier write paused the protocol; this send may
-                        # have taken the buffer below the low-water mark, and
-                        # the flush at the end of the turn finds nothing to
-                        # send and would say nothing.
-                        self._drained()
+                        self._resume_later()
                 elif n < 0 and errno != EAGAIN and errno != EINTR:
                     self._fatal_error(os_error(errno), "Fatal write error on socket transport")
                     return
@@ -1407,7 +1412,11 @@ cdef class Transport:
         cdef Core core = self.core
         cdef ssize_t n
         self.dirty = False
-        if self.closed or self.lost_scheduled or self.cur.len == self.cur.off:
+        if self.closed or self.lost_scheduled:
+            return
+        if self.cur.len == self.cur.off:
+            if self.proto_paused and self._buffered() <= self.low:
+                self._drained()  # see _resume_later
             return
         if core.uring:
             if self.send_inflight:
@@ -2329,9 +2338,16 @@ cdef class DatagramIO:
     cdef int fd
     cdef int family
     cdef bint connected
-    cdef object addr            # the address used last, and ...
-    cdef sockaddr_in6 raw       # ... the same for the kernel: most sockets
-    cdef socklen_t raw_len      # talk to one peer many times in a row
+    # The address used last, as an object and for the kernel: most sockets talk
+    # to one peer many times in a row. One pair for each direction. What
+    # recvfrom() reports must be our own spelling, never the one a program
+    # passed to sendto() ("0::1"): programs look peers up by it.
+    cdef object from_addr
+    cdef sockaddr_in6 from_raw
+    cdef socklen_t from_len
+    cdef object to_addr
+    cdef sockaddr_in6 to_raw
+    cdef socklen_t to_len
 
     def __cinit__(self, Core core, int fd, int family, bint connected):
         self.core = core
@@ -2349,16 +2365,18 @@ cdef class DatagramIO:
             if errno == EAGAIN or errno == EINTR:
                 return None
             raise os_error(errno)
-        if self.addr is None or raw_len != self.raw_len or memcmp(&raw, &self.raw, raw_len):
-            self.addr = address_of(&raw)
-            self.raw = raw
-            self.raw_len = raw_len
-        return PyBytes_FromStringAndSize(buf, n), self.addr
+        if self.from_addr is None or raw_len != self.from_len or memcmp(&raw, &self.from_raw, raw_len):
+            self.from_addr = address_of(&raw)
+            self.from_raw = raw
+            self.from_len = raw_len
+        return PyBytes_FromStringAndSize(buf, n), self.from_addr
 
     def sendto(self, data, addr):
         """Send one datagram. False, and nothing done, if this is not the
         common case or the socket takes no more for now."""
         cdef ssize_t n
+        cdef const sockaddr_in6 *raw = &self.to_raw
+        cdef socklen_t raw_len
         if not PyBytes_CheckExact(data) or not owned(self.core):
             return False
         if self.connected:
@@ -2366,10 +2384,17 @@ cdef class DatagramIO:
                 return False
             n = c_send(self.fd, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data), MSG_NOSIGNAL | MSG_DONTWAIT)
         else:
-            if addr is None or (addr is not self.addr and not self._parse(addr)):
+            if addr is None:
+                return False
+            if addr is self.from_addr:  # an answer
+                raw = &self.from_raw
+                raw_len = self.from_len
+            elif addr is self.to_addr or self._parse(addr):
+                raw_len = self.to_len
+            else:
                 return False
             n = c_sendto(self.fd, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data), MSG_NOSIGNAL | MSG_DONTWAIT,
-                         &self.raw, self.raw_len)
+                         raw, raw_len)
         if n < 0:
             if errno == EAGAIN or errno == EINTR:
                 return False
@@ -2398,9 +2423,9 @@ cdef class DatagramIO:
         if six:
             raw.sin6_flowinfo = htonl(addr[2])
             raw.sin6_scope_id = addr[3]
-        self.raw = raw
-        self.raw_len = sizeof(raw) if six else sizeof(sockaddr_in)
-        self.addr = addr
+        self.to_raw = raw
+        self.to_len = sizeof(raw) if six else sizeof(sockaddr_in)
+        self.to_addr = addr
         return True
 
 
@@ -4435,6 +4460,9 @@ cdef class LoopCore:
                     if not th.cancelled_c():
                         break
                     timers_pop(timers)
+                    # Dropped before the next look at the heap: a finalizer may
+                    # set a timer that comes first.
+                    th = None
                 th = None
         if not PyList_GET_SIZE(self.ready) and not ll_load_int(&self._stopping):
             # About to sleep: run pending Python signal handlers first. They
@@ -4444,10 +4472,9 @@ cdef class LoopCore:
         if (PyList_GET_SIZE(self.ready) or ll_load_int(&self._stopping)
                 or PyList_GET_SIZE(self._core.dirty)
                 or self._core._has_completions()):
-            # dirty: under epoll the flush above can empty a buffer and call
-            # resume_writing(), and what that writes waits for the next turn's
-            # flush; there is nothing to wake the loop for it. (Under io_uring
-            # the flush only queues sends, so dirty is empty here.)
+            # dirty: the flush above can call resume_writing(), and what that
+            # writes waits for the next turn's flush; there is nothing to wake
+            # the loop for it.
             timeout = 0
         elif PyList_GET_SIZE(timers):
             timeout = timers_top(timers)._when - monotonic()
@@ -4472,6 +4499,7 @@ cdef class LoopCore:
                 timers_pop(timers)
                 if not th.cancelled_c():
                     PyList_Append(self.ready, th)
+                th = None  # here, for the same reason
             th = None
 
         # Run what is ready now; what these callbacks schedule waits for the

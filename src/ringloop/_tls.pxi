@@ -432,7 +432,13 @@ cdef class SSLTransport:
                     if not incoming.pending and not sslobj.pending():
                         break
                     if self._app_get_buffer is not get_buffer:
-                        return self._read_app()
+                        # buffer_updated() handed the connection to another
+                        # protocol: the rest is its input. A loop, because the
+                        # peer decides how often that happens in one read.
+                        if self._app_get_buffer is None:
+                            return self._read_app()  # not buffered: takes all of it
+                        get_buffer = self._app_get_buffer
+                        buffer_updated = self._app_buffer_updated
             else:
                 try:
                     while True:
