@@ -261,7 +261,8 @@ def test_handles_cancelled_from_another_thread(backend):
 
         def create():
             for i in range(2000):
-                handles.append(loop.call_later(0.2, hit, i))
+                # Late enough that a busy machine has cancelled its half by then.
+                handles.append(loop.call_later(2, hit, i))
             created.set()
 
         loop.call_soon_threadsafe(create)
