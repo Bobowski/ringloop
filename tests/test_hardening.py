@@ -615,6 +615,8 @@ def test_accepted_connections_have_nodelay_and_a_socket_object(backend):
         sock = transport.get_extra_info("socket")
         assert sock.family == socket.AF_INET and sock.type == socket.SOCK_STREAM
         assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+        client = writer.get_extra_info("socket")
+        assert client.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
         assert transport.get_extra_info("peername") == writer.get_extra_info("sockname")
         writer.close()
         server.close()

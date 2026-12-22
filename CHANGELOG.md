@@ -53,6 +53,19 @@ Speed:
 - epoll: writes of 16 KiB and more go out from the caller's memory, and a
   `BufferedProtocol` with a large buffer is read into directly.
 - Closing and opening connections costs about 10 % fewer instructions.
+- io_uring: a stream of data (an upload) is read with `recv()`, no longer
+  through the shared receive buffers: about a third less CPU for bodies of
+  1 MiB. Bodies up to 64 KiB cost what they did.
+- io_uring: a server that answers one request at a time enters the kernel once
+  per request, not twice: 4 to 7 % less CPU.
+- io_uring: connections that arrive together no longer wait one turn each
+  (20 of them in a loop with 10 ms turns: 95 ms on average, now 10).
+- Opening a connection (`create_connection()`) costs 15 % fewer instructions.
+- Waking the loop from another thread takes one system call less.
+- epoll: accepting a single connection takes a `poll()` instead of a failed
+  `accept4()`, about 5 % of a short connection's CPU time.
+- UDP: a datagram there and back costs a third of the instructions and two
+  thirds of the CPU time; that is now less than under uvloop.
 
 ## 1.1.0
 

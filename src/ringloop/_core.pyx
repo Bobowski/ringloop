@@ -45,7 +45,7 @@ from libc.errno cimport (
 )
 from libc.stdint cimport int64_t, uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport calloc, free, malloc, realloc
-from libc.string cimport memcpy, memmove, memset, strerror
+from libc.string cimport memcmp, memcpy, memmove, memset, strerror
 from posix.types cimport off_t
 from posix.unistd cimport getpid
 
@@ -117,9 +117,12 @@ cdef extern from "<netinet/in.h>" nogil:
         INET6_ADDRSTRLEN
     unsigned short ntohs(unsigned short v)
     uint32_t ntohl(uint32_t v)
+    unsigned short htons(unsigned short v)
+    uint32_t htonl(uint32_t v)
 
 cdef extern from "<arpa/inet.h>" nogil:
     const char *inet_ntop(int af, const void *src, char *dst, unsigned int size)
+    int inet_pton(int af, const char *src, void *dst)
 
 cdef extern from "<sys/uio.h>" nogil:
     struct iovec:
@@ -138,6 +141,8 @@ cdef extern from "<sys/socket.h>" nogil:
     ssize_t c_send "send"(int fd, const void *buf, size_t n, int flags)
     ssize_t c_sendmsg "sendmsg"(int fd, const msghdr *msg, int flags)
     ssize_t c_recv "recv"(int fd, void *buf, size_t n, int flags)
+    ssize_t c_recvfrom "recvfrom"(int fd, void *buf, size_t n, int flags, void *addr, void *addrlen)
+    ssize_t c_sendto "sendto"(int fd, const void *buf, size_t n, int flags, const void *addr, unsigned int addrlen)
     int c_accept4 "accept4"(int fd, void *addr, void *addrlen, int flags)
     int c_getpeername "getpeername"(int fd, void *addr, void *addrlen)
     ctypedef unsigned int socklen_t
@@ -146,6 +151,7 @@ cdef extern from "<sys/socket.h>" nogil:
     struct sockaddr_storage:
         unsigned short ss_family
     enum:
+        AF_UNSPEC
         AF_INET
         AF_INET6
         AF_UNIX
@@ -171,7 +177,6 @@ cdef extern from "<netinet/tcp.h>" nogil:
 cdef extern from "<unistd.h>" nogil:
     int usleep(unsigned int usec)
     int c_close "close"(int fd)
-    ssize_t c_read "read"(int fd, void *buf, size_t n)
     ssize_t c_write "write"(int fd, const void *buf, size_t n)
 
 cdef extern from "<sys/eventfd.h>" nogil:
@@ -211,6 +216,7 @@ cdef extern from "<sys/epoll.h>" nogil:
         EPOLL_CTL_DEL
         EPOLL_CLOEXEC
         EPOLLIN
+        EPOLLET
         EPOLLOUT
         EPOLLERR
         EPOLLHUP
@@ -329,6 +335,8 @@ cdef object BufferedProtocol = asyncio.BufferedProtocol
 cdef bint _PY314 = sys.version_info >= (3, 14)
 cdef object copy_context = contextvars.copy_context
 cdef object _MISSING = object()
+cdef object _STREAM = _socket.SOCK_STREAM, _DGRAM = _socket.SOCK_DGRAM
+cdef object _TCP = _socket.IPPROTO_TCP, _UDP = _socket.IPPROTO_UDP
 
 # asyncio's wording (its debug mode raises the same error).
 cdef str WRONG_THREAD = "Non-thread-safe operation invoked on an event loop other than the current one"
@@ -440,6 +448,20 @@ cdef inline bint owned(Core core) noexcept:
     if core is None:
         return False
     return ll_load_u64_relaxed(&core.owner) == ll_thread_id()
+
+
+cdef object address_of(const sockaddr_in6 *a6):
+    """An IPv4, IPv6 or unnamed Unix address as the socket module writes it."""
+    cdef char text[INET6_ADDRSTRLEN]
+    cdef const sockaddr_in *a4 = <const sockaddr_in *><const void *>a6
+    cdef int family = (<const sockaddr *><const void *>a6).sa_family
+    if family == AF_INET:
+        inet_ntop(AF_INET, &a4.sin_addr, text, INET6_ADDRSTRLEN)
+        return (text.decode('ascii'), ntohs(a4.sin_port))
+    if family == AF_INET6:
+        inet_ntop(AF_INET6, &a6.sin6_addr, text, INET6_ADDRSTRLEN)
+        return (text.decode('ascii'), ntohs(a6.sin6_port), ntohl(a6.sin6_flowinfo), a6.sin6_scope_id)
+    return ''
 
 
 class _TransportClass(asyncio.Transport):
@@ -569,17 +591,7 @@ cdef class Transport:
 
     cdef object _peername(self):
         """`peer` as socket.getpeername() writes it."""
-        cdef char text[INET6_ADDRSTRLEN]
-        cdef const sockaddr_in *a4 = <const sockaddr_in *><void *>&self.peer
-        cdef const sockaddr_in6 *a6 = &self.peer
-        cdef int family = (<const sockaddr *><void *>&self.peer).sa_family
-        if family == AF_INET:
-            inet_ntop(AF_INET, &a4.sin_addr, text, INET6_ADDRSTRLEN)
-            return (text.decode('ascii'), ntohs(a4.sin_port))
-        if family == AF_INET6:
-            inet_ntop(AF_INET6, &a6.sin6_addr, text, INET6_ADDRSTRLEN)
-            return (text.decode('ascii'), ntohs(a6.sin6_port), ntohl(a6.sin6_flowinfo), a6.sin6_scope_id)
-        return ''  # an unnamed Unix socket
+        return address_of(&self.peer)
 
     cdef _set_protocol(self, object protocol):
         cdef object old, get_buf = None, buf_upd = None, data_recv = None
@@ -2197,6 +2209,141 @@ cdef class Listener:
         self.core.live.discard(self)
 
 
+cdef int numeric_host(object host, int family, void *binary) except -1:
+    """The family of a numeric address and the address itself (up to 16
+    bytes), or 0: it is a name, or has a scope ("%"), or is no address."""
+    cdef bytes text
+    try:
+        text = host.encode()
+    except (AttributeError, UnicodeError):
+        return 0
+    if b"\0" in text:
+        return 0
+    if (family == AF_UNSPEC or family == AF_INET) and inet_pton(AF_INET, text, binary) == 1:
+        return AF_INET
+    if (family == AF_UNSPEC or family == AF_INET6) and inet_pton(AF_INET6, text, binary) == 1:
+        return AF_INET6
+    return 0
+
+
+def numeric_addrinfo(host, port, family, type, proto):
+    """What getaddrinfo would answer for a numeric address, or None.
+
+    Saves the trip through the thread pool when there is nothing to look up
+    (asyncio does the same)."""
+    cdef char binary[16]
+    cdef int af
+    if host is None or proto not in (0, _TCP, _UDP):
+        return None
+    if type == _STREAM:
+        proto = _TCP
+    elif type == _DGRAM:
+        proto = _UDP
+    else:
+        return None
+    if isinstance(host, bytes):
+        try:
+            host = host.decode("idna")
+        except UnicodeError:
+            return None
+    af = numeric_host(host, family, binary)
+    if af == 0:
+        return None
+    if port is None or port == "" or port == b"":
+        port = 0
+    else:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return None  # a service name
+    if af == AF_INET6:
+        return _socket.AF_INET6, type, proto, "", (host, port, 0, 0)
+    return _socket.AF_INET, type, proto, "", (host, port)
+
+
+cdef class DatagramIO:
+    """The common case of `extras.DatagramTransport`'s two system calls, for
+    an IPv4 or IPv6 socket. What is not common stays there, in Python."""
+
+    cdef Core core
+    cdef int fd
+    cdef int family
+    cdef bint connected
+    cdef object addr            # the address used last, and ...
+    cdef sockaddr_in6 raw       # ... the same for the kernel: most sockets
+    cdef socklen_t raw_len      # talk to one peer many times in a row
+
+    def __cinit__(self, Core core, int fd, int family, bint connected):
+        self.core = core
+        self.fd = fd
+        self.family = family
+        self.connected = connected
+
+    def recvfrom(self):
+        """`(data, address)`, or None if there is nothing to read."""
+        cdef sockaddr_in6 raw
+        cdef socklen_t raw_len = sizeof(raw)
+        cdef char *buf = self.core._scratch()
+        cdef ssize_t n = c_recvfrom(self.fd, buf, SCRATCH_SIZE, MSG_DONTWAIT, &raw, &raw_len)
+        if n < 0:
+            if errno == EAGAIN or errno == EINTR:
+                return None
+            raise os_error(errno)
+        if self.addr is None or raw_len != self.raw_len or memcmp(&raw, &self.raw, raw_len):
+            self.addr = address_of(&raw)
+            self.raw = raw
+            self.raw_len = raw_len
+        return PyBytes_FromStringAndSize(buf, n), self.addr
+
+    def sendto(self, data, addr):
+        """Send one datagram. False, and nothing done, if this is not the
+        common case or the socket takes no more for now."""
+        cdef ssize_t n
+        if not PyBytes_CheckExact(data) or not owned(self.core):
+            return False
+        if self.connected:
+            if addr is not None:
+                return False
+            n = c_send(self.fd, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data), MSG_NOSIGNAL | MSG_DONTWAIT)
+        else:
+            if addr is None or (addr is not self.addr and not self._parse(addr)):
+                return False
+            n = c_sendto(self.fd, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data), MSG_NOSIGNAL | MSG_DONTWAIT,
+                         &self.raw, self.raw_len)
+        if n < 0:
+            if errno == EAGAIN or errno == EINTR:
+                return False
+            raise os_error(errno)
+        return True
+
+    cdef bint _parse(self, addr) except -1:
+        """Take over a numeric address, as datagram_received() gets it:
+        `(host, port)`, for IPv6 with flow info and scope. Everything else
+        (names, left out fields, mistakes) is for the socket module."""
+        cdef sockaddr_in6 raw
+        cdef sockaddr_in *a4 = <sockaddr_in *><void *>&raw
+        cdef bint six = self.family == AF_INET6
+        cdef object item
+        if type(addr) is not tuple or len(addr) != (4 if six else 2):
+            return False
+        for item in addr[1:]:
+            if type(item) is not int or not 0 <= item <= 65535:
+                return False
+        memset(&raw, 0, sizeof(raw))
+        if not numeric_host(addr[0], self.family, &raw.sin6_addr if six else <void *>&a4.sin_addr):
+            return False
+        # The port is in the same place in both.
+        (<sockaddr *><void *>&raw).sa_family = self.family
+        raw.sin6_port = htons(addr[1])
+        if six:
+            raw.sin6_flowinfo = htonl(addr[2])
+            raw.sin6_scope_id = addr[3]
+        self.raw = raw
+        self.raw_len = sizeof(raw) if six else sizeof(sockaddr_in)
+        self.addr = addr
+        return True
+
+
 cdef inline double monotonic() noexcept nogil:
     cdef timespec ts
     clock_gettime(CLOCK_MONOTONIC, &ts)
@@ -2405,7 +2552,9 @@ cdef class Core:
         if self.wakefd < 0:
             raise os_error(errno)
         self.wake_tag = epoll_tag(self.wakefd, 0, False)
-        ev.events = EPOLLIN
+        # Edge-triggered: each write wakes the loop once, and nobody has to
+        # read the counter back.
+        ev.events = EPOLLIN | EPOLLET
         ev.data.u64 = self.wake_tag
         if epoll_ctl(self.epfd, EPOLL_CTL_ADD, self.wakefd, &ev) < 0:
             raise os_error(errno)
@@ -2965,11 +3114,14 @@ cdef class Core:
         if fd < 0:
             raise ValueError("the socket is closed")
         self._ensure()
-        if sock.family in (_socket.AF_INET, _socket.AF_INET6) and sock.type == _socket.SOCK_STREAM:
-            c_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))  # as asyncio
         t = Transport.__new__(Transport)
+        peer.ss_family = AF_UNSPEC
         if c_getpeername(fd, <sockaddr *>&peer, &peer_len) == 0:
             t._set_peer(&peer, peer_len)
+        if peer.ss_family != AF_UNIX:
+            # As asyncio, for TCP; other sockets refuse it. (Asking the socket
+            # object for its family and type costs more than the call.)
+            c_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))
         ctx = copy_context()
         t._init(self, fd, sock, protocol, dict(extra) if extra else None, server, ctx)
         loop = self.loop
@@ -3275,7 +3427,7 @@ cdef class Core:
         here; reader/writer callbacks go onto the loop's ready queue."""
         cdef int n, i, fd
         cdef uint32_t ev, gen
-        cdef uint64_t ev_u64, drained
+        cdef uint64_t ev_u64
         cdef bint is_watch
         cdef object obj
         cdef tuple high_entry
@@ -3310,9 +3462,7 @@ cdef class Core:
                 ev_u64 = self.events[i].data.u64
                 ev = self.events[i].events
                 if ev_u64 == self.wake_tag:
-                    if c_read(self.wakefd, &drained, sizeof(drained)) < 0:
-                        pass  # already drained
-                    continue
+                    continue  # it only had to end the wait
                 fd = <int>(ev_u64 & 0x7FFFFFFF)
                 is_watch = ((ev_u64 >> 31) & 1) != 0
                 gen = <uint32_t>(ev_u64 >> 32)
