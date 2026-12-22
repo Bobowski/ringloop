@@ -724,6 +724,11 @@ cdef class Transport:
         cdef Core core = self.core
         if self.closed or self.eof_in or self.stash_eof or self.stash_err:
             return  # the end of input (or an error) is known, just not delivered yet
+        if self.stash is not None:
+            # _resume_stash() arms it once the stash is delivered. Armed now
+            # it would add up to 256 buffers each time the protocol pauses and
+            # resumes, and memory would grow as long as the peer sends faster.
+            return
         if core.uring:
             if self.recv_armed or self.rpoll_armed:
                 pass
