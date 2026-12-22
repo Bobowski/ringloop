@@ -134,6 +134,25 @@ def test_a_transport_on_a_listening_socket_is_refused(backend):
     run(main(), backend)
 
 
+def test_the_socket_of_a_closing_transport_may_be_taken_over(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        ours, peer = stream_pair("unix")
+        transport, protocol = await loop.create_connection(Recorder, sock=ours)
+        transport.close()
+        again = socket.socket(fileno=ours.detach())
+        transport, second = await loop.create_connection(Recorder, sock=again)
+        await asyncio.wait_for(protocol.lost, 5)
+        await settle()
+        peer.sendall(b"for the second")
+        await settle()
+        assert bytes(second.data) == b"for the second"
+        transport.close()
+        peer.close()
+
+    run(main(), backend)
+
+
 # -- Happy Eyeballs ------------------------------------------------------------------
 
 

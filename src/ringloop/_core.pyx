@@ -3202,7 +3202,9 @@ cdef class Core:
         if fd < 0:
             raise ValueError("the socket is closed")
         holder = self._fd_get(fd)
-        if holder is not None:
+        if holder is not None and not (type(holder) is Transport and (<Transport>holder).closing):
+            # As asyncio. The descriptor of a transport that is closing may be
+            # taken over (after sock.detach()).
             raise RuntimeError(f"File descriptor {fd} is used by a transport or a server ({holder!r})")
         self._ensure()
         t = Transport.__new__(Transport)

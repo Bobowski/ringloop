@@ -732,7 +732,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
 
     async def _sock_io(self, sock, writing, attempt):
         """Run `attempt()` now, or each time the socket becomes ready."""
-        _check_not_ssl_socket(sock)
+        if type(sock) is not socket.socket:  # asked first: isinstance() is slow to say no
+            _check_not_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:  # as asyncio: checked in debug mode
             raise ValueError("the socket must be non-blocking")
         try:
