@@ -392,8 +392,9 @@ def test_start_tls_after_a_stream(backend, tls, kind):
     run(main(), backend)
 
 
+@pytest.mark.parametrize("twice", [False, True], ids=["pause", "pause-resume-pause"])
 @pytest.mark.parametrize("turns", [1, 2, 3])
-def test_a_slow_reader_does_not_pile_up_input(backend, turns):
+def test_a_slow_reader_does_not_pile_up_input(backend, turns, twice):
     """The protocol pauses for every piece and resumes a few turns later, as
     servers do with a request body, and the peer keeps the socket full. What
     was sent and not yet delivered stays in the kernel: under io_uring each
@@ -432,6 +433,9 @@ def test_a_slow_reader_does_not_pile_up_input(backend, turns):
                 if self.cycles_done == cycles:
                     done.set_result(sent - self.received)
                 self.transport.pause_reading()
+                if twice:
+                    self.transport.resume_reading()
+                    self.transport.pause_reading()
                 self.later(turns)
 
             def later(self, n):
