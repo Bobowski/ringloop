@@ -45,6 +45,7 @@ cdef class SSLTransport:
     cdef double _handshake_timeout
     cdef double _shutdown_timeout
     cdef Py_ssize_t _backlog_size
+    cdef Py_ssize_t _own_output      # bytes OpenSSL wrote by itself since the peer last took all, see _flush_own()
     cdef Py_ssize_t _high
     cdef Py_ssize_t _low
     cdef int _state
@@ -58,6 +59,7 @@ cdef class SSLTransport:
     cdef bint _eof_pending
     cdef bint _defer_read
     cdef bint _app_paused_writing
+    cdef bint _own_held              # the raw transport does not read, because of _own_output
 
     def __init__(self, loop, app_protocol, sslcontext, waiter=None,
                  bint server_side=False, server_hostname=None,
@@ -109,6 +111,8 @@ cdef class SSLTransport:
         self._app_paused_writing = False
         self._backlog = None
         self._backlog_size = 0
+        self._own_output = 0
+        self._own_held = False
         self._high = HIGH_WATER
         self._low = LOW_WATER
         self._set_app_protocol(app_protocol)
@@ -284,6 +288,10 @@ cdef class SSLTransport:
             app.pause_writing()
 
     def resume_writing(self):
+        self._own_output = 0
+        if self._own_held:
+            self._own_held = False
+            self._resume_raw()
         self._maybe_resume_writing()
 
     # -- handshake -----------------------------------------------------------
@@ -474,7 +482,7 @@ cdef class SSLTransport:
             self._fatal_error(exc, "Fatal error on SSL protocol")
             return
         if self._outgoing.pending:
-            self._flush()
+            self._flush_own()
         if self._backlog is not None:
             self._retry_backlog()
         if eof or self._eof_pending:
@@ -525,7 +533,7 @@ cdef class SSLTransport:
         if self._state != _TLS_OPEN:
             self._raw.resume_reading()
         elif self._incoming.pending <= HIGH_WATER:
-            self._raw.resume_reading()
+            self._resume_raw()
             self._loop.call_soon(self._read_app)
         else:
             # Much is waiting already: first see how much of it the application
@@ -536,7 +544,7 @@ cdef class SSLTransport:
             self._loop.call_soon(self._resume_raw)
 
     def _resume_raw(self):
-        if self._raw is not None and not ll_load_int_relaxed(&self._app_paused):
+        if self._raw is not None and not self._own_held and not ll_load_int_relaxed(&self._app_paused):
             self._raw.resume_reading()
 
     def is_reading(self):
@@ -554,6 +562,20 @@ cdef class SSLTransport:
                 (<Transport>raw)._write_bytes_c(data)
             else:
                 raw.write(data)
+
+    cdef void _flush_own(self) except *:
+        """Send what OpenSSL wrote by itself while it read (a TLS 1.2 peer that
+        asks for a renegotiation gets an alert each time). The peer decides how
+        much that is, and the application knows nothing of it: while the peer
+        does not take it, nothing more is read. What the application wrote does
+        not count, or two peers that both write before they read would wait for
+        each other."""
+        self._own_output += self._outgoing.pending
+        self._flush()
+        if (self._own_output > HIGH_WATER and not self._own_held and self._raw is not None
+                and getattr(self._raw, "_protocol_paused", False)):
+            self._own_held = True   # until resume_writing()
+            self._raw.pause_reading()
 
     def write(self, data):
         if self._core is not None and not owned(self._core):
@@ -601,6 +623,8 @@ cdef class SSLTransport:
             total = view.nbytes
         if total == 0:
             return
+        if self._outgoing.pending:
+            self._flush_own()  # not the application's output
         try:
             while written < total:
                 sub = view if written == 0 else view[written:]
@@ -725,8 +749,8 @@ cdef class SSLTransport:
         self._timer = self._loop.call_later(
             self._shutdown_timeout, self._shutdown_timed_out
         )
-        if ll_load_int_relaxed(&self._app_paused):
-            raw.resume_reading()
+        self._own_held = False
+        raw.resume_reading()  # whatever held it: the peer's close_notify is still to be read
         self._do_shutdown()
 
     def close(self):
