@@ -190,6 +190,165 @@ def test_an_idle_ring_is_not_counted_as_io_wait():
     assert ticks - others < 0.3 * seconds * hz, f"{ticks} iowait ticks (epoll loop: {others})"
 
 
+def test_a_turn_without_news_makes_no_system_call():
+    _uring_or_skip()
+
+    async def main():
+        core = asyncio.get_running_loop()._core
+        server = await asyncio.start_server(lambda r, w: None, HOST, 0)
+        await asyncio.sleep(0.05)  # the accept is queued, the core's epoll set is watched
+        await asyncio.sleep(0)
+        turns, enters = core.turns, core._ring_enters()
+        for _ in range(1000):
+            await asyncio.sleep(0)
+        turns, enters = core.turns - turns, core._ring_enters() - enters
+        server.close()
+        return turns, enters
+
+    turns, enters = ringloop.run(main(), backend="uring")
+    assert turns >= 1000
+    assert enters < 50  # not 0: another thread or a late event may add a few
+
+
+def test_a_loop_that_never_sleeps_sees_everything(backend):
+    # A callback that schedules itself again: no turn waits, and under
+    # io_uring most turns do not enter the kernel. Connections, input, output,
+    # ends, add_reader, timers and other threads must be noticed all the same.
+    async def main():
+        loop = asyncio.get_running_loop()
+        spinning = True
+
+        def spin():
+            if spinning:
+                loop.call_soon(spin)
+
+        async def echo(reader, writer):
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+            writer.close()
+
+        def client(port):  # on a thread: only the kernel tells the loop about it
+            with socket.create_connection((HOST, port), 10) as sock:
+                for size in (1, 100, 300_000):
+                    sock.sendall(b"x" * size)
+                    left = size
+                    while left:
+                        left -= len(sock.recv(65536))
+                sock.shutdown(socket.SHUT_WR)
+                return sock.recv(1)
+
+        server = await asyncio.start_server(echo, HOST, 0)
+        port = server.sockets[0].getsockname()[1]
+        rsock, wsock = socket.socketpair()
+        rsock.setblocking(False)
+        readable, posted = loop.create_future(), loop.create_future()
+        loop.add_reader(rsock, lambda: readable.done() or readable.set_result(rsock.recv(9)))
+        spin()
+        try:
+            async with asyncio.timeout(20):
+                for _ in range(3):
+                    ends = await asyncio.gather(*(asyncio.to_thread(client, port) for _ in range(4)))
+                    assert ends == [b""] * 4
+                threading.Timer(0.02, wsock.send, (b"now",)).start()
+                assert await readable == b"now"
+                threading.Timer(0.02, loop.call_soon_threadsafe, (posted.set_result, 1)).start()
+                assert await posted == 1
+                await asyncio.sleep(0.01)
+        finally:
+            spinning = False
+            loop.remove_reader(rsock)
+            rsock.close()
+            wsock.close()
+            server.close()
+
+    run(main(), backend)
+
+
+def test_a_wake_up_that_came_while_the_loop_was_busy_loses_no_later_one(backend):
+    # No socket: the epoll set holds only the wake-up descriptor, and turns
+    # that do not wait leave it alone. Posts that arrive during such turns, and
+    # posts that arrive when the loop sleeps again, all run.
+    async def main():
+        loop = asyncio.get_running_loop()
+        for _ in range(20):
+            busy, asleep = loop.create_future(), loop.create_future()
+            thread = threading.Thread(target=loop.call_soon_threadsafe, args=(busy.set_result, None))
+            thread.start()
+            while not busy.done():
+                await asyncio.sleep(0)
+            thread.join()
+            threading.Timer(0.002, loop.call_soon_threadsafe, (asleep.set_result, None)).start()
+            await asyncio.wait_for(asleep, 5)
+
+    ringloop.run(main(), backend=backend)
+
+
+@pytest.mark.parametrize("size", [100, 8_000_000])
+def test_close_after_write_while_the_peer_keeps_sending(backend, size):
+    # close() leaves the reading side registered until the flush (epoll): no
+    # input may reach the protocol after it, the loop must not spin on the
+    # input that waits, and the whole output arrives.
+    async def main():
+        loop = asyncio.get_running_loop()
+        after_close = []
+
+        class Answer(asyncio.Protocol):
+            closed = False
+
+            def connection_made(self, transport):
+                self.transport = transport
+
+            def data_received(self, data):
+                if self.closed:
+                    after_close.append(len(data))
+                    return
+                self.closed = True
+                self.transport.write(b"y" * size)
+                self.transport.close()
+
+        server = await loop.create_server(Answer, HOST, 0)
+        sock = socket.create_connection(server.sockets[0].getsockname())
+        try:
+            sock.sendall(b"first")
+            sock.setblocking(False)
+            turns = loop._core.turns
+            for _ in range(20):
+                try:
+                    sock.send(b"more")
+                except OSError:
+                    break  # the server has closed: its answer is still to be read
+                await asyncio.sleep(0.005)
+            turns = loop._core.turns - turns
+            got = 0
+            sock.setblocking(True)
+            sock.settimeout(10)
+
+            def drain():
+                nonlocal got
+                try:
+                    while data := sock.recv(1 << 20):
+                        got += len(data)
+                except ConnectionResetError:
+                    pass  # unread input at the close: a reset, after the answer or in its place
+
+            await asyncio.to_thread(drain)
+        finally:
+            sock.close()
+            server.close()
+        assert not after_close
+        assert turns < 300
+        return got
+
+    got = run(main(), backend)
+    if size > 1_000_000:
+        # The peer sent on while the answer was on its way: what was not read
+        # at the close resets the connection, as under asyncio.
+        assert got > 0
+    else:
+        assert got in (0, size)
+
+
 def test_more_requests_than_the_submission_queue_holds(backend):
     if backend != "uring":
         pytest.skip("io_uring only")

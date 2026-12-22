@@ -33,7 +33,7 @@ typedef struct {
     unsigned seen_wait_flags;  /* tests: every flag a waiting ll_submit_and_wait passed */
     unsigned seen_nowait_flags; /* tests: likewise, for the calls that do not wait */
     /* submission queue */
-    unsigned *sq_khead, *sq_ktail;
+    unsigned *sq_khead, *sq_ktail, *sq_kflags;
     unsigned sq_mask, sq_entries, sq_tail; /* sq_tail: local, published on submit */
     struct ll_sqe *sqes;
     /* completion queue */
@@ -54,10 +54,12 @@ typedef struct {
     unsigned long spilled;     /* how many SQEs ever went through the spill */
     int broken;                /* an SQE was lost (out of memory): the ring cannot be trusted */
     struct ll_sqe sink;
+    unsigned long enters;      /* tests: how many io_uring_enter calls this ring has made */
     unsigned test_fail_submits; /* tests: pretend the kernel refuses the next N mid-turn submits */
 } ll_ring;
 
 static inline int ll__enter(ll_ring *r, unsigned submit, unsigned wait, unsigned flags, void *arg, size_t argsz) {
+    r->enters++;
     return (int)syscall(__NR_io_uring_enter, r->fd, submit, wait, flags, arg, argsz);
 }
 
@@ -110,8 +112,8 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
     r->fd = -1;
     ll_init_step = "io_uring_setup";
     memset(&p, 0, sizeof p);
-    p.flags = LL_SETUP_SINGLE_ISSUER | LL_SETUP_DEFER_TASKRUN | LL_SETUP_SUBMIT_ALL
-            | LL_SETUP_CQSIZE | LL_SETUP_CLAMP;
+    p.flags = LL_SETUP_SINGLE_ISSUER | LL_SETUP_DEFER_TASKRUN | LL_SETUP_TASKRUN_FLAG
+            | LL_SETUP_SUBMIT_ALL | LL_SETUP_CQSIZE | LL_SETUP_CLAMP;
     p.cq_entries = entries * 4;
     r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
     if (r->fd < 0) return -errno;
@@ -145,6 +147,7 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
     char *sq = r->ring_ptr, *cq = r->cq_ptr;
     r->sq_khead = (unsigned *)(sq + p.sq_off.head);
     r->sq_ktail = (unsigned *)(sq + p.sq_off.tail);
+    r->sq_kflags = (unsigned *)(sq + p.sq_off.flags);
     r->sq_mask = *(unsigned *)(sq + p.sq_off.ring_mask);
     r->sq_entries = p.sq_entries;
     unsigned *array = (unsigned *)(sq + p.sq_off.array);
@@ -279,6 +282,15 @@ static unsigned ll_submit_all(ll_ring *r) {
     return ll_unsubmitted(r);
 }
 
+/* Whether an enter that submits nothing and does not wait could bring any
+ * completion. With DEFER_TASKRUN the kernel only notes that a request has
+ * something to do and does it in the next enter; LL_SETUP_TASKRUN_FLAG makes
+ * it say so in the shared flags. */
+static inline int ll_kernel_has_work(ll_ring *r) {
+    return (atomic_load_explicit((_Atomic unsigned *)r->sq_kflags, memory_order_acquire)
+            & (LL_SQ_TASKRUN | LL_SQ_CQ_OVERFLOW)) != 0;
+}
+
 /* Submit everything queued and wait for at least `wait` completions.
  * timeout_ns < 0: no timeout. Returns 0, 1 if a signal interrupted the wait,
  * or -errno. */
@@ -293,6 +305,8 @@ static inline int ll_submit_and_wait(ll_ring *r, unsigned wait, int64_t timeout_
         wait = 0;
     }
     unsigned n = ll_sq_pending(r);
+    /* Callbacks are ready to run and no socket has news: no system call. */
+    if (n == 0 && wait == 0 && !ll_kernel_has_work(r)) return 0;
     atomic_store_explicit((_Atomic unsigned *)r->sq_ktail, r->sq_tail, memory_order_release);
     int rc;
     unsigned flags = LL_ENTER_GETEVENTS | (wait ? r->enter_wait_flags : 0);

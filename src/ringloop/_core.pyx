@@ -5,7 +5,8 @@
 `Core`. `Core.poll()` is one I/O turn:
 
 1. flush every transport that buffered output since the last turn,
-2. one `io_uring_enter` (submit + wait), or one `epoll_wait`,
+2. one `io_uring_enter` (submit + wait; none if callbacks are ready, nothing is
+   queued and the kernel has no news), or one `epoll_wait`,
 3. run the completions: accepted sockets, received bytes, finished sends.
 
 `add_reader` / `add_writer` registrations and the wake-up eventfd live in an
@@ -78,9 +79,13 @@ cdef extern from "Python.h":
     PyFrameObject *PyThreadState_GetFrame(PyThreadState *tstate)
     int PyContext_Enter(object ctx) except -1
     int PyContext_Exit(object ctx) except -1
-    # The same two, on a borrowed pointer (no temporary reference).
+    # The same two, and some bytes macros, on a borrowed pointer (no temporary
+    # reference).
     int context_enter "PyContext_Enter"(PyObject *ctx) except -1
     int context_exit "PyContext_Exit"(PyObject *ctx) except -1
+    bint is_bytes "PyBytes_CheckExact"(PyObject *o)
+    Py_ssize_t bytes_size "PyBytes_GET_SIZE"(PyObject *o)
+    char *bytes_data "PyBytes_AS_STRING"(PyObject *o)
     object PyContext_CopyCurrent()
     object PyContext_Copy(object ctx)
     int PyErr_CheckSignals() except -1
@@ -253,6 +258,7 @@ cdef extern from "ll_uring.h" nogil:
         unsigned buf_size
         unsigned spill_n
         unsigned long spilled
+        unsigned long enters
         unsigned test_fail_submits
         int broken
     int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsigned buf_size)
@@ -1146,17 +1152,17 @@ cdef class Transport:
         cdef Py_ssize_t i, n, total = 0
         cdef char *q
         for i in range(count):
-            if not PyBytes_CheckExact(<object>items[i]):
+            if not is_bytes(items[i]):
                 return False
-            total += PyBytes_GET_SIZE(<object>items[i])
+            total += bytes_size(items[i])
         if total == 0:
             return True
         if total > self.cur.cap - self.cur.len:
             out_grow(&self.cur, total)
         q = self.cur.p + self.cur.len
         for i in range(count):
-            n = PyBytes_GET_SIZE(<object>items[i])
-            memcpy(q, PyBytes_AS_STRING(<object>items[i]), n)
+            n = bytes_size(items[i])
+            memcpy(q, bytes_data(items[i]), n)
             q += n
         self.cur.len += total
         return True
@@ -1822,8 +1828,10 @@ cdef class Transport:
         ll_store_int_relaxed(&self.closing, 1)
         if self._buffered() == 0:
             self._schedule_lost(None)  # which cancels what is outstanding
-        else:
+        elif self.core.uring or self.pollout:
             self._stop_reading()       # no more input while the output drains
+        # else (epoll) the flush at the end of this turn sends the output, and
+        # if the socket does not take all of it, asks for "writable" only.
 
     def abort(self):
         if not owned(self.core):
@@ -2774,6 +2782,10 @@ cdef class Core:
             return None
         return self.ring.features, self.ring.seen_wait_flags, self.ring.seen_nowait_flags
 
+    def _ring_enters(self):
+        """Tests: how many io_uring_enter calls the ring has made."""
+        return self.ring.enters
+
     cdef inline void _submit_now(self) noexcept:
         """Hand queued requests to the kernel without waiting for the turn
         (the kernel refuses if this is not the ring's thread)."""
@@ -3398,7 +3410,9 @@ cdef class Core:
             # of its own so far (only callbacks, timers, add_reader/add_writer
             # and the wake-up fd, which live in the epoll set either way)
             # waits here and creates no ring.
-            self._epoll_turn(ns)
+            if wait or self.watch or self.live:
+                self._epoll_turn(ns)
+            # else only the wake-up fd is in the set, and it is for ending a wait.
             return
         if not self.epoll_armed:
             ll_prep_poll(&self.ring, self.epfd, POLLIN, OP_EPOLL)

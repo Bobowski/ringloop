@@ -131,6 +131,13 @@ Speed:
 - Waking the loop from another thread takes one system call less.
 - epoll: accepting a single connection takes a `poll()` instead of a failed
   `accept4()`, about 5 % of a short connection's CPU time.
+- A turn of the loop that only runs callbacks makes no system call under
+  io_uring, or in a loop without sockets: `await asyncio.sleep(0)` takes half
+  the CPU time. A request that a task answers after three such turns costs
+  about 12 % less when requests come one at a time; with many at once, when
+  they share the turns, there is no difference to measure.
+- epoll: a connection closed right after its answer takes one system call less
+  (of 11), up to 5 % of its CPU time.
 - UDP: a datagram there and back costs a third of the instructions and two
   thirds of the CPU time; that is now less than under uvloop.
 
