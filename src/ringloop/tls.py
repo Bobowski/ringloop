@@ -321,10 +321,22 @@ class SSLTransport(asyncio.Transport):
         if not self._app_paused:
             return
         self._app_paused = False
-        if self._raw is not None:
+        if self._raw is None:
+            return
+        if self._state != _OPEN:
             self._raw.resume_reading()
-            if self._state == _OPEN:
-                self._loop.call_soon(self._read_app)
+            return
+        # First what is waiting here, then the socket again, unless the
+        # application has paused meanwhile. An application that pauses after
+        # every buffer would otherwise take in more with each resume than it
+        # gives out, without limit, and an end of input could overtake what is
+        # still waiting.
+        self._loop.call_soon(self._read_app)
+        self._loop.call_soon(self._resume_raw)
+
+    def _resume_raw(self):
+        if self._raw is not None and not self._app_paused:
+            self._raw.resume_reading()
 
     def is_reading(self):
         return not self._app_paused and not self._closing
