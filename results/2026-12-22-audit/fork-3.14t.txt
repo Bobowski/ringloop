@@ -1,0 +1,7 @@
+## fork_with_threads
+   asyncio    ok 0 of 120 forked children hung or crashed (gil=False)
+   uvloop     ok 0 of 120 forked children hung or crashed (gil=False)
+   old uring  BUG 2 of 120 forked children hung or crashed (gil=False)
+   old epoll  BUG 1 of 120 forked children hung or crashed (gil=False)
+   new uring  ok 0 of 120 forked children hung or crashed (gil=False)
+   new epoll  ok 0 of 120 forked children hung or crashed (gil=False)

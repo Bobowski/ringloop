@@ -14,12 +14,13 @@ asyncio.run(main(), loop_factory=ringloop.new_event_loop)
 
 | File | Holds |
 | --- | --- |
-| `_core.pyx` (Cython) | `LoopCore`: ready queue, timer heap, `call_soon` / `call_later` / `add_reader`. `Core`: the I/O turn on io_uring or epoll. `Transport`: stream sockets. `Listener`: accept |
+| `_core.pyx` (Cython) | `LoopCore`: ready queue, timer heap, `call_soon` / `call_later` / `add_reader`, tasks. `Core`: the I/O turn on io_uring or epoll. `Transport`: stream sockets. `Listener`: accept |
+| `_tls.pxi` (Cython, part of `_core`) | `SSLTransport`: TLS on `ssl.MemoryBIO`, one object that is both the raw transport's protocol and the application's transport |
 | `ll_uring.h` (C) | io_uring by raw syscalls: ring setup, provided-buffer ring, SQE builders, the spill list for a full submission queue. No liburing, no libuv |
 | `ll_abi.h` (C) | The part of the io_uring ABI the engine uses, written out, so that the extension builds against any kernel headers (`tests/abi_check.c` compares it with the kernel's header) |
 | `ll_sync.h` (C) | Atomic loads, stores and compare-and-swap for the few fields other threads touch |
 | `loop.py` | `Loop`: run / stop / close, tasks, exception handler, executors, DNS, signals, `sock_*`, `create_server`, `create_connection`, Unix sockets, `start_tls`; `Server` |
-| `tls.py` | `SSLTransport`: TLS on `ssl.MemoryBIO`, one object that is both the raw transport's protocol and the application's transport |
+| `tls.py` | The import name of `SSLTransport` |
 | `extras.py` | Pipes, subprocesses, datagram endpoints (Python on `add_reader` / `add_writer`); `sendfile` |
 | `__init__.py` | `run`, `new_event_loop`; on systems other than Linux these hand out asyncio's loop |
 
@@ -135,7 +136,8 @@ thread runs it, the thread calling into it. That thread is the loop's
   for its duration, so setting up on one thread and running on another
   works; two threads using an idle loop at the same moment get the error
   instead of a race. `Server.close()`, `start_serving()`, `loop.close()` and
-  the transports written in Python (TLS, pipes, subprocesses, UDP) check
+  TLS transports and the transports written in Python (pipes, subprocesses,
+  UDP) check
   before they change anything (a TLS record encrypted but never sent would
   break the connection).
 - **`close()` and `abort()` are the exception.** The garbage collector runs
@@ -212,7 +214,7 @@ thread runs it, the thread calling into it. That thread is the loop's
   wake-up socket.
 - **Scheduling is two lists and a native heap.** `call_soon` appends to a
   list; a turn swaps it for an empty one and runs the batch, so callbacks
-  scheduled by callbacks wait for the next turn. Timers are a binary heap of
+  scheduled by callbacks wait for the next turn. Timers are a 4-ary heap of
   the `TimerHandle` objects themselves, ordered by (time, insertion) on C
   fields; both containers are ordinary lists, so the garbage collector still
   sees everything a pending callback keeps alive.
@@ -222,12 +224,14 @@ thread runs it, the thread calling into it. That thread is the loop's
   responses plus the wait for new input are one syscall. If more than the
   high-water mark is buffered, the transport first tries a plain
   non-blocking `send`, so a large response does not pause the protocol for
-  nothing.
+  nothing. On epoll a write of 16 KiB or more always tries this first,
+  with `sendmsg` straight from the caller's memory; only what the socket did
+  not take is copied.
 - **Output is copied, into pooled buffers.** A transport takes a buffer from
   a per-loop pool on its first write and gives it back when the send
   completes, so idle connections hold none. The copy is ~1 µs for 16 KiB.
-  A multi-megabyte `write()` is copied once too; sending large buffers by
-  reference is not done.
+  On io_uring a multi-megabyte `write()` is copied once too: a send in
+  flight would have to keep the caller's buffer.
 - **Accept is inline.** `protocol_factory()` and `connection_made()` run
   from the accept completion: no coroutine, no Task, no socket object per
   connection (one is created only if `get_extra_info("socket")`,
@@ -284,11 +288,19 @@ thread runs it, the thread calling into it. That thread is the loop's
   the BIO nor OpenSSL has bytes left instead of reading until
   `SSLWantReadError`; this relies on OpenSSL taking one record at a time
   from the BIO (no read-ahead, which `ssl` never enables).
+- **TLS always says goodbye.** When the peer ends its TCP side without a
+  `close_notify`, the transport still sends its own before it closes, as RFC
+  8446 (6.1) asks. A client that half-closed and reads on can then tell a
+  whole answer from a cut one. asyncio and uvloop send nothing, and lose what
+  `eof_received()` wrote. One CPython test asserts asyncio's behaviour
+  (`conformance/cpython_skips.txt`).
 
 ## Known gaps
 
 - In a forked child a loop of the parent is closed: create a new one. A
-  fork hook (`os.register_at_fork`) does it. The ring's queues and the epoll
+  fork hook (`os.register_at_fork`) does it. It takes the posting lock of
+  every loop before the fork and gives it back in the parent, so the child
+  never inherits a lock some other thread held. The ring's queues and the epoll
   set are shared with the parent, so the child must not queue a request or
   change a registration: the hook drops the child's references without a
   word to the kernel, closes the child's copies of the connections, and
@@ -319,8 +331,9 @@ thread runs it, the thread calling into it. That thread is the loop's
   the unregister call, which the engine does not use (closing the ring
   frees the buffer ring).
 - Pipes, subprocesses and UDP are correct but not accelerated.
-- Not done: zero-copy send, registered file descriptors, large writes by
-  reference, a Cython build of `tls.py`.
+- Not done: zero-copy send, registered file descriptors, and, on io_uring,
+  large writes by reference and reads straight into a `BufferedProtocol`'s
+  buffer (epoll does both; bulk transfers are where uvloop is ahead).
 - The engine is Linux only. Elsewhere `ringloop.run()` and
   `new_event_loop()` use asyncio's loop (`ringloop.NATIVE` is false).
 - `Handle.cancel()` from another thread does not wait for a callback that is

@@ -1,0 +1,12 @@
+python | micro_server --read buffered | median of 7x2s | 4 CPUs
+ work pipe thr  loop                   req/s  µs/req  cores  capacity  scale  errors
+    0    1   1  ringloop               36030    6.21   0.22    161020  1.00x  0
+    0    1   1  ringloop@epoll         32402    7.78   0.25    128547  1.00x  0
+    0    1   1  uvloop                 34056   10.65   0.37     93917  1.00x  0
+    0    1   1  asyncio                36225   12.24   0.43     81711  1.00x  0
+
+    0   16   1  ringloop              431182    0.57   0.25   1755375  1.00x  0
+    0   16   1  ringloop@epoll        387104    0.65   0.25   1530138  1.00x  0
+    0   16   1  uvloop                372589    0.81   0.27   1232932  1.00x  0
+    0   16   1  asyncio               311895    0.97   0.30   1030184  1.00x  0
+

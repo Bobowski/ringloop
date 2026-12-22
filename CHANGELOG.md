@@ -6,6 +6,54 @@ The versions follow semantic versioning. The public interface is what
 `python -m ringloop` and `ringloop.pytest_plugin`. Everything else,
 `ringloop._core` included, can change in any release.
 
+## Unreleased
+
+Fixes. Each was reproduced on 1.1.0 first, and asyncio and uvloop were asked
+what the right behaviour is (`results/2026-12-22-audit/`).
+
+- epoll: a connection whose buffer never emptied kept every byte it had
+  sent: streaming 48 MiB with 128 KiB queued grew the process by 48 MiB.
+- epoll: an event for a closed descriptor could call the reader registered
+  on a new descriptor with the same number.
+- A listening socket that was shut down made the loop spin at full CPU.
+- `loop.stop()` from another thread after a run had ended stopped the next
+  `run_until_complete()` ("Event loop stopped before Future completed").
+- `get_extra_info("peername")` in `connection_lost()` after a reset was
+  `None`; the address is now kept from the start.
+- `remove_reader()` / `remove_writer()` for a closed descriptor raised
+  `EBADF`.
+- Write pipes: `abort()` after the pipe had closed could remove the reader of
+  another pipe with the same descriptor number.
+- `writelines()` with an iterable that aborts the transport sent data after
+  the abort.
+- io_uring: a TLS handshake that timed out with a full send buffer left the
+  socket open.
+- `start_tls()` could deliver data before it had returned the transport.
+- `add_reader()` on the loop's own wake-up descriptor silently broke
+  `call_soon_threadsafe()`; it is refused.
+- `type(transport)()` gave an object that crashed the process; it raises
+  `TypeError`.
+- Free-threaded builds: a child of `fork()` could hang when other threads
+  were posting to a loop (about 1 fork in 100 under stress).
+
+Changes:
+
+- epoll: `resume_writing()` is called at the low-water mark, not at zero.
+- `write_eof()` during `loop.sendfile()` raises instead of cutting the file
+  short.
+- TLS: the end of input waits while the protocol has paused reading.
+- `loop.close()` closes the listening sockets of servers left open.
+- UDP: `pause_reading()`, `resume_reading()` and `is_reading()`.
+- `sendfile()` gives other tasks a turn after every 4 MiB; accepting many
+  connections at once on epoll is spread over turns.
+
+Speed:
+
+- TLS is compiled with the engine, and timers use a 4-ary heap.
+- epoll: writes of 16 KiB and more go out from the caller's memory, and a
+  `BufferedProtocol` with a large buffer is read into directly.
+- Closing and opening connections costs about 10 % fewer instructions.
+
 ## 1.1.0
 
 - io_uring: a half-closed connection that the protocol keeps open made the

@@ -177,8 +177,13 @@ a pre-fork server) share the connections evenly on both backends. After
 - A half-closed connection that the protocol keeps open (`eof_received()`
   returned true) is closed, with `connection_lost`, when its other half ends
   or the peer resets it. asyncio notices at the next write.
-- `resume_writing()` is called when buffered output drops to or below the
-  low-water mark.
+- On epoll `resume_writing()` is called at the low-water mark, as under
+  asyncio. On io_uring it is called when the write buffer is empty: a send
+  completes when all of it has left, not part by part.
+- Over TLS, a peer that ends its side without a `close_notify` still gets
+  one when the transport closes (asyncio and uvloop close without a word).
+- `write_eof()` while `loop.sendfile()` runs raises `RuntimeError` (asyncio
+  cuts the file short).
 - `add_reader` / `add_writer` refuse a descriptor that a transport or server
   of the same loop owns.
 

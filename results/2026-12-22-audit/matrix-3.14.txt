@@ -1,0 +1,196 @@
+## outbuf_growth
+   asyncio    ok +0MiB after 48MiB streamed, 128KiB queued
+   uvloop     ok +0MiB after 48MiB streamed, 128KiB queued
+   old uring  ok +0MiB after 48MiB streamed, 128KiB queued
+   old epoll  BUG +48MiB after 48MiB streamed, 128KiB queued
+   new uring  ok +0MiB after 48MiB streamed, 128KiB queued
+   new epoll  ok +0MiB after 48MiB streamed, 128KiB queued
+## tls_connect_cancel_leak
+   asyncio    ok 0 fds left after 20 cancelled connects (0 after gc)
+   uvloop     ok 0 fds left after 20 cancelled connects (0 after gc)
+   old uring  ok 0 fds left after 20 cancelled connects (0 after gc)
+   old epoll  ok 0 fds left after 20 cancelled connects (0 after gc)
+   new uring  ok 0 fds left after 20 cancelled connects (0 after gc)
+   new epoll  ok 0 fds left after 20 cancelled connects (0 after gc)
+## tls_timeout_full_sndbuf
+   asyncio    ok ConnectionAbortedError; socket closed 0.3s after the timeout
+   uvloop     ok ConnectionAbortedError; socket closed 0.3s after the timeout
+   old uring  BUG ConnectionAbortedError; socket still open 0.3s after the timeout
+   old epoll  ok ConnectionAbortedError; socket closed 0.3s after the timeout
+   new uring  ok ConnectionAbortedError; socket closed 0.3s after the timeout
+   new epoll  ok ConnectionAbortedError; socket closed 0.3s after the timeout
+## paused_pollout_rst
+   asyncio    ok ConnectionResetError,ConnectionResetError,BrokenPipeError,BrokenPipeError
+   uvloop     ok ConnectionResetError,ConnectionResetError,BrokenPipeError,BrokenPipeError
+   old uring  ok BrokenPipeError,BrokenPipeError,BrokenPipeError,BrokenPipeError
+   old epoll  ok ConnectionResetError,ConnectionResetError,BrokenPipeError,BrokenPipeError
+   new uring  ok BrokenPipeError,BrokenPipeError,BrokenPipeError,BrokenPipeError
+   new epoll  ok ConnectionResetError,ConnectionResetError,BrokenPipeError,BrokenPipeError
+## stale_event_reused_fd
+   asyncio    ok no spurious callback
+   uvloop     ok no spurious callback
+   old uring  ok no spurious callback
+   old epoll  BUG callback ran for a pipe with no data
+   new uring  ok no spurious callback
+   new epoll  ok no spurious callback
+## remove_reader_closed_fd
+   asyncio    BUG OSError: [Errno 9] Bad file descriptor
+   uvloop     ok returns (None, None)
+   old uring  BUG OSError: [Errno 9] Bad file descriptor
+   old epoll  BUG OSError: [Errno 9] Bad file descriptor
+   new uring  ok returns (True, True)
+   new epoll  ok returns (True, True)
+## resume_at_low_water
+   asyncio    ok resume_writing() with 192512 bytes buffered (low=196608)
+   uvloop     ok resume_writing() with 196608 bytes buffered (low=196608)
+   old uring  DIFF resume_writing() with 0 bytes buffered (low=196608)
+   old epoll  DIFF resume_writing() with 0 bytes buffered (low=196608)
+   new uring  DIFF resume_writing() with 0 bytes buffered (low=196608)
+   new epoll  ok resume_writing() with 194560 bytes buffered (low=196608)
+## writelines_abort_inside
+   asyncio    ok peer got b''
+   uvloop     BUG peer got b'first-after-abort'
+   old uring  BUG peer got b'after-abort'
+   old epoll  BUG peer got b'after-abort'
+   new uring  ok peer got b''
+   new epoll  ok peer got b''
+## write_eof_in_sendfile
+   asyncio    BUG write_eof accepted; peer got 10240/2097152; sendfile BrokenPipeError
+   uvloop     n/a NotImplementedError()
+   old uring  BUG write_eof accepted; peer got 10240/2097152; sendfile BrokenPipeError
+   old epoll  BUG write_eof accepted; peer got 10240/2097152; sendfile BrokenPipeError
+   new uring  ok raised RuntimeError; peer got 2097152/2097152; sendfile ok
+   new epoll  ok raised RuntimeError; peer got 2097152/2097152; sendfile ok
+## tls_eof_while_paused
+   asyncio    BUG events while paused: ['eof', 'lost']
+   uvloop     BUG events while paused: ['eof', 'lost']
+   old uring  BUG events while paused: ['eof', 'lost']
+   old epoll  BUG events while paused: ['eof', 'lost']
+   new uring  ok events while paused: []
+   new epoll  ok events while paused: []
+## start_tls_early_data
+   asyncio    BUG ['data', 'returned']
+   uvloop     ok ['returned', 'data']
+   old uring  BUG ['data', 'returned']
+   old epoll  BUG ['data', 'returned']
+   new uring  ok ['returned', 'data']
+   new epoll  ok ['returned', 'data']
+## tls_typed_memoryview
+   asyncio    ok data 'correct', read sizes [16, 16, 8]
+   uvloop     ok data 'correct', read sizes [16, 16, 8]
+   old uring  ok data 'correct', read sizes [16, 16, 8]
+   old epoll  ok data 'correct', read sizes [16, 16, 8]
+   new uring  ok data 'correct', read sizes [40]
+   new epoll  ok data 'correct', read sizes [40]
+## tls_peername_after_reset
+   asyncio    BUG peername in connection_lost: [(None,)]
+   uvloop     BUG peername in connection_lost: [(None,)]
+   old uring  ok peername in connection_lost: known
+   old epoll  ok peername in connection_lost: known
+   new uring  ok peername in connection_lost: known
+   new epoll  ok peername in connection_lost: known
+## tcp_peername_after_reset
+   asyncio    ok peername in connection_lost: known
+   uvloop     ok peername in connection_lost: known
+   old uring  BUG peername in connection_lost: [(None,)]
+   old epoll  BUG peername in connection_lost: [(None,)]
+   new uring  ok peername in connection_lost: known
+   new epoll  ok peername in connection_lost: known
+## pipe_abort_after_close
+   asyncio    AttributeError: 'NoneType' object has no attribute '_remove_reader'  [exit 1]
+   uvloop     ok reader on the reused fd still works (reused=True)
+   old uring  BUG abort() removed another pipe's reader (reused=True)
+   old epoll  BUG abort() removed another pipe's reader (reused=True)
+   new uring  ok reader on the reused fd still works (reused=True)
+   new epoll  ok reader on the reused fd still works (reused=True)
+## udp_sendto_after_close
+   asyncio    DIFF sendto right after close / after connection_lost: ['silent', 'AttributeError']
+   uvloop     ok sendto right after close / after connection_lost: ['silent', 'silent']
+   old uring  ok sendto right after close / after connection_lost: ['silent', 'silent']
+   old epoll  ok sendto right after close / after connection_lost: ['silent', 'silent']
+   new uring  ok sendto right after close / after connection_lost: ['silent', 'silent']
+   new epoll  ok sendto right after close / after connection_lost: ['silent', 'silent']
+## udp_pause_reading
+   asyncio    supported
+   uvloop     not supported (AttributeError)
+   old uring  not supported (NotImplementedError)
+   old epoll  not supported (NotImplementedError)
+   new uring  supported
+   new epoll  supported
+## shutdown_listener_spin
+   asyncio    ok 10124 errors, 45% CPU over 0.5s
+   uvloop     python: src/unix/stream.c:513: uv__server_io: Assertion `events & POLLIN' failed.  [exit -6]
+   old uring  BUG 62243 errors, 65% CPU over 0.5s
+   old epoll  BUG 48551 errors, 62% CPU over 0.5s
+   new uring  ok 1 errors, 0% CPU over 0.5s
+   new epoll  ok 1 errors, 0% CPU over 0.5s
+## sendfile_hogs_loop
+   asyncio    ok longest stall of other tasks 4.6 ms (600 MiB)
+   uvloop     NotImplementedError  [exit 1]
+   old uring  ok longest stall of other tasks 6.8 ms (600 MiB)
+   old epoll  ok longest stall of other tasks 8.9 ms (600 MiB)
+   new uring  ok longest stall of other tasks 4.1 ms (600 MiB)
+   new epoll  ok longest stall of other tasks 4.2 ms (600 MiB)
+## unix_symlink_path
+   asyncio    bound; path is a socket
+   uvloop     bound; path is a socket
+   old uring  bound; path is a socket
+   old epoll  bound; path is a socket
+   new uring  bound; path is a socket
+   new epoll  bound; path is a socket
+## subprocess_cancel_leak
+   asyncio    ok 0 fds left after 10 cancelled spawns
+   uvloop     ok 1 fds left after 10 cancelled spawns
+   old uring  ok 0 fds left after 10 cancelled spawns
+   old epoll  ok 0 fds left after 10 cancelled spawns
+   new uring  ok 0 fds left after 10 cancelled spawns
+   new epoll  ok 0 fds left after 10 cancelled spawns
+## accept_storm_latency
+   asyncio    longest turn while accepting 2000: 48.4 ms
+   uvloop     longest turn while accepting 2000: 5.5 ms
+   old uring  longest turn while accepting 2000: 3.7 ms
+   old epoll  longest turn while accepting 2000: 14.3 ms
+   new uring  longest turn while accepting 2000: 1.1 ms
+   new epoll  longest turn while accepting 2000: 5.5 ms
+## loop_close_listener
+   asyncio    listening socket still open after loop.close()
+   uvloop     closed
+   old uring  listening socket still open after loop.close()
+   old epoll  listening socket still open after loop.close()
+   new uring  closed
+   new epoll  closed
+## stop_poison
+   asyncio    ok next run unaffected
+   uvloop     ok next run unaffected
+   old uring  BUG next run: Event loop stopped before Future completed.
+   old epoll  BUG next run: Event loop stopped before Future completed.
+   new uring  ok next run unaffected
+   new epoll  ok next run unaffected
+## close_inflight_send
+   asyncio    ok 0/20 closes sent bytes from freed memory
+   uvloop     ok 0/20 closes sent bytes from freed memory
+   old uring  ok 0/20 closes sent bytes from freed memory
+   old epoll  ok 0/20 closes sent bytes from freed memory
+   new uring  ok 0/20 closes sent bytes from freed memory
+   new epoll  ok 0/20 closes sent bytes from freed memory
+## fork_with_threads
+   asyncio    ok 0 of 120 forked children hung or crashed (gil=True)
+   uvloop     ok 0 of 120 forked children hung or crashed (gil=True)
+   old uring  ok 0 of 120 forked children hung or crashed (gil=True)
+   old epoll  ok 0 of 120 forked children hung or crashed (gil=True)
+   new uring  ok 0 of 120 forked children hung or crashed (gil=True)
+   new epoll  ok 0 of 120 forked children hung or crashed (gil=True)
+## instantiate_internal
+   asyncio    n/a
+   uvloop     n/a
+   old uring  BUG segfault in type(transport)().write(b'')  [exit -11]
+   old epoll  BUG segfault in type(transport)().write(b'')  [exit -11]
+   new uring  ok TypeError
+   new epoll  ok TypeError
+## own_wakefd
+   asyncio    n/a
+   uvloop     n/a
+   old uring  BUG cross-thread wake-ups lost
+   old epoll  BUG cross-thread wake-ups lost
+   new uring  ok refused
+   new epoll  ok refused

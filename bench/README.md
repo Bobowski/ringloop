@@ -19,6 +19,7 @@ cc -O2 -pthread -o bench/loadgen bench/loadgen.c
 | `run.py` | Stario's benchmark application on each loop (`serve.py`) | a checkout of [Stario](https://github.com/stariodev/stario) in `STARIO_CHECKOUT` |
 | `clients.py` | The same application with 2,000 SSE clients, or 10,000 idle keep-alive clients | the same |
 | `tls.py` | The same application over TLS (`tls_client.py`) | the same, and `openssl` |
+| `exact.py` | instructions per request of the same application for an exact number of requests: differences of a percent, also on a busy machine | the same |
 | `stario_vs_uvloop.sh` | `run.py`, `clients.py` and `tls.py` in one go: Stario on uvloop vs ringloop (io_uring and epoll); results in `../results/stario-<date>/` | the same, and uvloop |
 | `remote_client.py` | Stario's application loaded from another machine (`serve.py --host 0.0.0.0` on the server) | `loadgen` built on the client machine |
 

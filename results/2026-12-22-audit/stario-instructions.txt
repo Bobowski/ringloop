@@ -1,0 +1,40 @@
+conns=1   plaintext  uvloop                                                            17277  1.000x  spread 17246-17327
+conns=1   plaintext  ringloop@RINGLOOP_BACKEND=uring                                   16023  0.927x  spread 15993-16056
+conns=1   plaintext  ringloop@RINGLOOP_BACKEND=uring (1.1.0)      16002  0.926x  spread 15990-16040
+conns=1   plaintext  ringloop@RINGLOOP_BACKEND=epoll                                   14499  0.839x  spread 14498-14504
+conns=1   plaintext  ringloop@RINGLOOP_BACKEND=epoll (1.1.0)      14649  0.848x  spread 14617-14669
+conns=1   json       uvloop                                                            21324  1.000x  spread 21324-21365
+conns=1   json       ringloop@RINGLOOP_BACKEND=uring                                   20072  0.941x  spread 20072-20101
+conns=1   json       ringloop@RINGLOOP_BACKEND=uring (1.1.0)      20053  0.940x  spread 20039-20092
+conns=1   json       ringloop@RINGLOOP_BACKEND=epoll                                   18539  0.869x  spread 18538-18578
+conns=1   json       ringloop@RINGLOOP_BACKEND=epoll (1.1.0)      18713  0.878x  spread 18698-18751
+conns=1   validate   uvloop                                                            34154  1.000x  spread 34145-34194
+conns=1   validate   ringloop@RINGLOOP_BACKEND=uring                                   32874  0.963x  spread 32873-32903
+conns=1   validate   ringloop@RINGLOOP_BACKEND=uring (1.1.0)      32879  0.963x  spread 32862-32904
+conns=1   validate   ringloop@RINGLOOP_BACKEND=epoll                                   31308  0.917x  spread 31306-31339
+conns=1   validate   ringloop@RINGLOOP_BACKEND=epoll (1.1.0)      31591  0.925x  spread 31576-31613
+conns=1   page       uvloop                                                          1337554  1.000x  spread 1336135-1337554
+conns=1   page       ringloop@RINGLOOP_BACKEND=uring                                 1331669  0.996x  spread 1331633-1331867
+conns=1   page       ringloop@RINGLOOP_BACKEND=uring (1.1.0)    1331556  0.996x  spread 1330254-1331586
+conns=1   page       ringloop@RINGLOOP_BACKEND=epoll                                 1331490  0.995x  spread 1331476-1331490
+conns=1   page       ringloop@RINGLOOP_BACKEND=epoll (1.1.0)    1333644  0.997x  spread 1332334-1333666
+conns=32  plaintext  uvloop                                                            16725  1.000x  spread 16699-16737
+conns=32  plaintext  ringloop@RINGLOOP_BACKEND=uring                                   13687  0.818x  spread 13619-13993
+conns=32  plaintext  ringloop@RINGLOOP_BACKEND=uring (1.1.0)      13605  0.813x  spread 13597-13833
+conns=32  plaintext  ringloop@RINGLOOP_BACKEND=epoll                                   13313  0.796x  spread 13302-13408
+conns=32  plaintext  ringloop@RINGLOOP_BACKEND=epoll (1.1.0)      13382  0.800x  spread 13343-13448
+conns=32  json       uvloop                                                            20766  1.000x  spread 20765-20771
+conns=32  json       ringloop@RINGLOOP_BACKEND=uring                                   17665  0.851x  spread 17652-17686
+conns=32  json       ringloop@RINGLOOP_BACKEND=uring (1.1.0)      17617  0.848x  spread 17603-17638
+conns=32  json       ringloop@RINGLOOP_BACKEND=epoll                                   17332  0.835x  spread 17328-17345
+conns=32  json       ringloop@RINGLOOP_BACKEND=epoll (1.1.0)      17398  0.838x  spread 17394-17411
+conns=32  validate   uvloop                                                            33547  1.000x  spread 33534-33578
+conns=32  validate   ringloop@RINGLOOP_BACKEND=uring                                   30445  0.908x  spread 30413-30496
+conns=32  validate   ringloop@RINGLOOP_BACKEND=uring (1.1.0)      30525  0.910x  spread 30423-30657
+conns=32  validate   ringloop@RINGLOOP_BACKEND=epoll                                   30053  0.896x  spread 30002-30089
+conns=32  validate   ringloop@RINGLOOP_BACKEND=epoll (1.1.0)      30225  0.901x  spread 30182-30335
+conns=32  page       uvloop                                                          1334416  1.000x  spread 1334206-1334745
+conns=32  page       ringloop@RINGLOOP_BACKEND=uring                                 1329336  0.996x  spread 1329304-1329430
+conns=32  page       ringloop@RINGLOOP_BACKEND=uring (1.1.0)    1329148  0.996x  spread 1329058-1329255
+conns=32  page       ringloop@RINGLOOP_BACKEND=epoll                                 1330295  0.997x  spread 1330138-1330651
+conns=32  page       ringloop@RINGLOOP_BACKEND=epoll (1.1.0)    1331454  0.998x  spread 1331420-1331464
