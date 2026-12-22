@@ -1173,8 +1173,17 @@ cdef class Transport:
             return
         if self.cur.len > self.cur.off:
             self._maybe_pause_protocol()
-        if self.proto_paused and not self.lost_scheduled and self._buffered() <= self.low:
-            self._drained()
+        elif self.proto_paused:
+            self._resume_later()
+
+    cdef _resume_later(self):
+        """A write has emptied the buffer of a paused protocol. The flush at the
+        end of the turn calls resume_writing(). Not the write itself: what
+        resume_writing() writes would land between two write() calls of the
+        program, in the middle of a message."""
+        if not self.dirty:
+            self.dirty = True
+            self.core.dirty.append(self)
 
     cdef inline bint _should_direct_send(self, Py_ssize_t cur_avail, Py_ssize_t n) noexcept:
         cdef bint over_high = cur_avail > self.high or n > self.high - cur_avail
@@ -1333,11 +1342,7 @@ cdef class Transport:
                         self.core._give(&self.cur)
                     self._sync_buffered()
                     if self.proto_paused:
-                        # An earlier write paused the protocol; this send may
-                        # have taken the buffer below the low-water mark, and
-                        # the flush at the end of the turn finds nothing to
-                        # send and would say nothing.
-                        self._drained()
+                        self._resume_later()
                 elif n < 0 and errno != EAGAIN and errno != EINTR:
                     self._fatal_error(os_error(errno), "Fatal write error on socket transport")
                     return
@@ -1364,7 +1369,11 @@ cdef class Transport:
         cdef Core core = self.core
         cdef ssize_t n
         self.dirty = False
-        if self.closed or self.lost_scheduled or self.cur.len == self.cur.off:
+        if self.closed or self.lost_scheduled:
+            return
+        if self.cur.len == self.cur.off:
+            if self.proto_paused and self._buffered() <= self.low:
+                self._drained()  # see _resume_later
             return
         if core.uring:
             if self.send_inflight:

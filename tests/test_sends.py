@@ -8,13 +8,14 @@ import hashlib
 import random
 import signal
 import socket
+import ssl
 import struct
 import threading
 
 import pytest
 
 from .test_bulk_input import tcp_pair
-from .test_loop import Recorder, backend, run  # noqa: F401  (fixture)
+from .test_loop import Recorder, backend, run, tls  # noqa: F401  (fixtures)
 
 
 async def full_socket(loop):
@@ -274,3 +275,108 @@ def test_one_turn_per_request():
     import ringloop
 
     ringloop.run(main())
+
+
+class Reader:
+    """The peer: reads everything there is, at once, whenever it is told to."""
+
+    def __init__(self, sock, context):
+        sock.setblocking(False)
+        self.sock, self.got, self.tls = sock, bytearray(), None
+        if context is not None:
+            self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            self.tls = context.wrap_bio(self.incoming, self.outgoing, server_hostname="localhost")
+
+    def read(self):
+        sink = self.got if self.tls is None else bytearray()
+        try:
+            while data := self.sock.recv(1 << 20):
+                sink += data
+        except BlockingIOError:
+            pass
+        if self.tls is not None:
+            self.incoming.write(sink)
+            try:
+                while data := self.tls.read(1 << 20):
+                    self.got += data
+            except ssl.SSLWantReadError:
+                pass
+            self.sock.sendall(self.outgoing.read())
+
+    def send(self, data):
+        if self.tls is not None:
+            self.tls.write(data)
+            data = self.outgoing.read()
+        self.sock.sendall(data)
+
+
+@pytest.mark.parametrize("how", ["write", "writelines"])
+@pytest.mark.parametrize("secure", [False, True])
+def test_resume_writing_waits_until_write_has_returned(backend, tls, secure, how):
+    # A paused program may go on writing. If the peer has read meanwhile, a
+    # write empties the buffer; what resume_writing() then writes must not
+    # land between two write() calls that make one message.
+    calls = []
+
+    class Server(asyncio.Protocol):
+        writing = False
+
+        def connection_made(self, transport):
+            self.transport = transport
+
+        def pause_writing(self):
+            calls.append("pause")
+
+        def resume_writing(self):
+            calls.append("resume inside write()" if self.writing else "resume")
+            if len(calls) <= 6:
+                self.transport.write(b"[queued]")
+
+        def data_received(self, data):
+            self.writing = True
+            paused = calls.count("pause")
+            while calls.count("pause") == paused:
+                if how == "write":
+                    self.transport.write(b"." * 100_000)
+                else:
+                    self.transport.writelines([b"." * 50_000, b"." * 50_000])
+            peer.read()
+            for piece in (b"[he", b"ad ", b"body]"):
+                self.transport.write(piece)
+            self.writing = False
+
+    async def main():
+        nonlocal peer
+        loop = asyncio.get_running_loop()
+        ours, theirs = socket.socketpair()
+        ours.setblocking(False)
+        peer = Reader(theirs, tls[1] if secure else None)
+        connecting = loop.create_task(loop.connect_accepted_socket(Server, ours, ssl=tls[0] if secure else None))
+        while not connecting.done():
+            if secure:
+                try:
+                    peer.tls.do_handshake()
+                except ssl.SSLWantReadError:
+                    pass
+                theirs.sendall(peer.outgoing.read())
+                try:
+                    peer.incoming.write(theirs.recv(1 << 20))
+                except BlockingIOError:
+                    pass
+            await asyncio.sleep(0.001)
+        transport, _ = await connecting
+        for turn in range(1, 5):
+            peer.send(b"go")
+            deadline = loop.time() + 20
+            while len(calls) < 2 * turn and loop.time() < deadline:
+                await asyncio.sleep(0.001)
+                peer.read()
+        await asyncio.sleep(0.01)
+        peer.read()
+        assert calls == ["pause", "resume"] * 4
+        assert bytes(peer.got).replace(b".", b"") == b"[head body][queued]" * 3 + b"[head body]"
+        transport.abort()
+        theirs.close()
+
+    peer = None
+    run(main(), backend)
