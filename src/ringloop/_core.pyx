@@ -2269,9 +2269,16 @@ cdef class DatagramIO:
     cdef int fd
     cdef int family
     cdef bint connected
-    cdef object addr            # the address used last, and ...
-    cdef sockaddr_in6 raw       # ... the same for the kernel: most sockets
-    cdef socklen_t raw_len      # talk to one peer many times in a row
+    # The address used last, as an object and for the kernel: most sockets talk
+    # to one peer many times in a row. One pair for each direction. What
+    # recvfrom() reports must be our own spelling, never the one a program
+    # passed to sendto() ("0::1"): programs look peers up by it.
+    cdef object from_addr
+    cdef sockaddr_in6 from_raw
+    cdef socklen_t from_len
+    cdef object to_addr
+    cdef sockaddr_in6 to_raw
+    cdef socklen_t to_len
 
     def __cinit__(self, Core core, int fd, int family, bint connected):
         self.core = core
@@ -2289,16 +2296,18 @@ cdef class DatagramIO:
             if errno == EAGAIN or errno == EINTR:
                 return None
             raise os_error(errno)
-        if self.addr is None or raw_len != self.raw_len or memcmp(&raw, &self.raw, raw_len):
-            self.addr = address_of(&raw)
-            self.raw = raw
-            self.raw_len = raw_len
-        return PyBytes_FromStringAndSize(buf, n), self.addr
+        if self.from_addr is None or raw_len != self.from_len or memcmp(&raw, &self.from_raw, raw_len):
+            self.from_addr = address_of(&raw)
+            self.from_raw = raw
+            self.from_len = raw_len
+        return PyBytes_FromStringAndSize(buf, n), self.from_addr
 
     def sendto(self, data, addr):
         """Send one datagram. False, and nothing done, if this is not the
         common case or the socket takes no more for now."""
         cdef ssize_t n
+        cdef const sockaddr_in6 *raw = &self.to_raw
+        cdef socklen_t raw_len
         if not PyBytes_CheckExact(data) or not owned(self.core):
             return False
         if self.connected:
@@ -2306,10 +2315,17 @@ cdef class DatagramIO:
                 return False
             n = c_send(self.fd, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data), MSG_NOSIGNAL | MSG_DONTWAIT)
         else:
-            if addr is None or (addr is not self.addr and not self._parse(addr)):
+            if addr is None:
+                return False
+            if addr is self.from_addr:  # an answer
+                raw = &self.from_raw
+                raw_len = self.from_len
+            elif addr is self.to_addr or self._parse(addr):
+                raw_len = self.to_len
+            else:
                 return False
             n = c_sendto(self.fd, PyBytes_AS_STRING(data), PyBytes_GET_SIZE(data), MSG_NOSIGNAL | MSG_DONTWAIT,
-                         &self.raw, self.raw_len)
+                         raw, raw_len)
         if n < 0:
             if errno == EAGAIN or errno == EINTR:
                 return False
@@ -2338,9 +2354,9 @@ cdef class DatagramIO:
         if six:
             raw.sin6_flowinfo = htonl(addr[2])
             raw.sin6_scope_id = addr[3]
-        self.raw = raw
-        self.raw_len = sizeof(raw) if six else sizeof(sockaddr_in)
-        self.addr = addr
+        self.to_raw = raw
+        self.to_len = sizeof(raw) if six else sizeof(sockaddr_in)
+        self.to_addr = addr
         return True
 
 

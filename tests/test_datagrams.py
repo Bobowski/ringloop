@@ -123,6 +123,49 @@ def test_every_answer_goes_to_its_own_peer(backend, host):
     run(main(), backend)
 
 
+@pytest.mark.skipif(not has_ipv6(), reason="no IPv6")
+@pytest.mark.parametrize("spellings", [
+    ("::1", ["0:0:0:0:0:0:0:1", "0::1", "::0001", "0:0::0:1"]),
+    ("::ffff:127.0.0.1", ["::ffff:7f00:1", "::FFFF:127.0.0.1", "0::ffff:7F00:0001"]),
+])
+def test_a_peer_has_one_address(backend, spellings):
+    # However the program wrote the address it sends to, datagrams from there
+    # come from the address in the socket module's spelling, as under asyncio.
+    # (A peer that names its own address could else pass for many.)
+    canonical, others = spellings
+
+    class Text(str):
+        pass
+
+    async def main():
+        transport, protocol, address = await endpoint("::")
+        host = "::1" if canonical == "::1" else HOST
+        peers = [plain_socket(host) for _ in range(2)]
+        ports = [peer.getsockname()[1] for peer in peers]
+        turns = 0
+        for host_text in [*others, Text(canonical), canonical]:
+            for scope in (0, 1):
+                for i, peer in [*enumerate(peers)] * 2:
+                    # The one sent to answers at once, or after the other spoke.
+                    order = (i, 1 - i) if turns % 4 < 2 else (1 - i, i)
+                    turns += 1
+                    transport.sendto(b"%d" % i, (host_text, ports[i], 0, scope))
+                    for speaker in order:
+                        peers[speaker].sendto(b"%d" % speaker, (host, address[1]))
+                    await settle()
+                    assert protocol.got == [(b"%d" % n, (canonical, ports[n], 0, 0)) for n in order]
+                    assert all(type(addr[0]) is str for _, addr in protocol.got)
+                    protocol.got.clear()
+                    transport.sendto(b"again", (canonical, ports[i], 0, 0))
+                    peer.settimeout(5)
+                    assert [peer.recv(100), peer.recv(100)] == [b"%d" % i, b"again"]
+        for peer in peers:
+            peer.close()
+        transport.close()
+
+    run(main(), backend)
+
+
 def test_a_refused_datagram_is_reported(backend):
     async def main():
         with plain_socket() as gone:
