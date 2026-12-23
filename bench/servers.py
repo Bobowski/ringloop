@@ -48,6 +48,7 @@ SERVERS = {
     "uvicorn + ringloop": uvicorn("ringloop:new_event_loop"),
     "uvicorn + ringloop/epoll": uvicorn("ringloop:new_event_loop", RINGLOOP_BACKEND="epoll"),
     "uvicorn + uvloop": uvicorn("uvloop"),
+    "uvicorn + zuvloop": uvicorn("zuvloop:new_event_loop"),
     "uvicorn + asyncio": uvicorn("asyncio"),
     "granian + rloop": granian("rloop"),
     "granian + uvloop": granian("uvloop"),

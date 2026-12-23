@@ -432,6 +432,7 @@ def test_happy_eyeballs_tries_the_next_address(backend):
     run(main(), backend)
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_interleave_address_families():
     from ringloop.loop import _interleave_addrinfos
     v4 = [(socket.AF_INET, 1, 6, "", (f"10.0.0.{i}", 80)) for i in range(3)]
@@ -615,6 +616,7 @@ def _ring_fds():
     return count
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_a_loop_without_sockets_creates_no_ring():
     before = _ring_fds()
 
@@ -648,6 +650,7 @@ def test_many_loops_fit_in_the_default_memlock_limit(backend):
 
 # -- the package ---------------------------------------------------------------------
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_loop_factory_and_version():
     assert ringloop.NATIVE and ringloop.__version__
 
@@ -657,6 +660,7 @@ def test_loop_factory_and_version():
     assert asyncio.run(main(), loop_factory=ringloop.new_event_loop) is ringloop.Loop
 
 
+@pytest.mark.skipif(os.name == "nt", reason="patches sys.platform to darwin")
 def test_other_systems_get_asyncios_loop():
     # The engine is Linux-only; elsewhere the same program runs on asyncio's loop.
     import subprocess
@@ -865,6 +869,7 @@ def test_task_factory_and_task_names(backend):
         loop.set_task_factory(factory)
         task = loop.create_task(asyncio.sleep(0), name="named")
         assert task.get_name() == "named"
+        assert made == [{"name": "named"}]
         await task
 
     run(main(), backend)
@@ -918,6 +923,7 @@ def test_a_server_cannot_start_on_a_closed_loop(backend):
     ("localhost", 80, 0, None),
     (None, 80, 0, None),
 ])
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_numeric_addresses_skip_the_resolver(host, port, family, answer):
     from ringloop._core import numeric_addrinfo
 

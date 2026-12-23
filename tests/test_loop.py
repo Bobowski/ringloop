@@ -15,19 +15,9 @@ import pytest
 
 import ringloop
 
+from .conftest import backend  # noqa: F401  (re-exported for sibling test modules)
+
 HOST = "127.0.0.1"
-
-
-@pytest.fixture(params=["uring", "epoll"])
-def backend(request):
-    if request.param == "uring":
-        loop = ringloop.new_event_loop(backend="auto")
-        try:
-            if loop.backend != "uring":
-                pytest.skip("io_uring not available here")
-        finally:
-            loop.close()
-    return request.param
 
 
 def run(coro, backend):

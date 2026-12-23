@@ -56,6 +56,7 @@ def _rss_kib():
 # -- FAILS on 1.1.0 (e495db9), passes here -----------------------------------
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 @pytest.mark.skipif("asan" in os.environ.get("LD_PRELOAD", ""),
                     reason="AddressSanitizer keeps freed memory: RSS says nothing")
 def test_c1_outbuf_bounded_growth_under_epoll():
@@ -168,6 +169,7 @@ def test_c4_tls_handshake_timeout_with_full_sendbuf_aborts_immediately(backend, 
     run(main(), backend)
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_c6_stale_epoll_event_ignored_on_reused_fd():
     async def main():
         loop = asyncio.get_running_loop()
@@ -237,6 +239,7 @@ def test_c7_remove_reader_on_closed_fd_does_not_raise_ebadf(backend):
     run(main(), backend)
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_c8_partial_send_calls_resume_writing_at_low_water():
     # epoll only. An io_uring send carries MSG_WAITALL: the kernel reports it
     # when all of it has left, so there the buffer goes from "all" to nothing.
@@ -414,7 +417,7 @@ def test_c11d_ssl_backlog_triggers_pause_and_resume_writing(backend, tls):
         try:
             t_cli.set_write_buffer_limits(high=1024, low=256)
             # The TLS 1.3 client is done before the server has its last flight.
-            while srv_protos[0].transport is None:
+            while not srv_protos or srv_protos[0].transport is None:
                 await asyncio.sleep(0.005)
             block_writes[0] = True
             t_cli.write(b"B" * 4096)
@@ -727,6 +730,7 @@ def test_invalid_backend_no_spurious_resource_warning():
     if not ringloop.NATIVE:
         pytest.skip("native extension only")
 
+    gc.collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ResourceWarning)
         with pytest.raises(ValueError):
@@ -814,6 +818,7 @@ def test_listener_with_a_dead_socket_does_not_spin(backend):
 # c5 no input was found that hangs 1.1.0 (TCP and Unix, reset and close: the
 # kernel always reports EPOLLOUT with the error); it keeps the path covered.
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_c1_writelines_rollback_after_outbuf_compaction():
     async def main():
         loop = asyncio.get_running_loop()
@@ -852,6 +857,7 @@ def test_c1_writelines_rollback_after_outbuf_compaction():
     run(main(), "epoll")
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_c5_epoll_paused_with_pollout_and_rst_does_not_deadlock():
     async def main():
         loop = asyncio.get_running_loop()

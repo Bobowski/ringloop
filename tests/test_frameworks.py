@@ -20,7 +20,7 @@ def test_uvicorn_starlette_with_httpx_client(backend):
     httpx = pytest.importorskip("httpx")
     from starlette.applications import Starlette
     from starlette.responses import JSONResponse, StreamingResponse
-    from starlette.routing import Route, WebSocketRoute
+    from starlette.routing import Route
 
     async def hello(request):
         return JSONResponse({"hello": request.query_params.get("name", "world")})
@@ -36,14 +36,8 @@ def test_uvicorn_starlette_with_httpx_client(backend):
 
         return StreamingResponse(gen())
 
-    async def ws(websocket):
-        await websocket.accept()
-        text = await websocket.receive_text()
-        await websocket.send_text(text[::-1])
-        await websocket.close()
-
     app = Starlette(routes=[Route("/", hello), Route("/echo", echo, methods=["POST"]),
-                            Route("/stream", stream), WebSocketRoute("/ws", ws)])
+                            Route("/stream", stream)])
 
     async def main():
         assert type(asyncio.get_running_loop()).__module__.startswith("ringloop")

@@ -15,7 +15,6 @@ import threading
 import pytest
 
 import ringloop
-from ringloop.tls import SSLTransport
 
 from .test_loop import HOST, Recorder, backend, run, serve, tls  # noqa: F401  (fixtures)
 
@@ -241,8 +240,10 @@ class RawTransport:
     resume_reading = pause_reading
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 @pytest.mark.parametrize("then", ["on", "plain", "pause", "close", "raise", "end"])
 def test_tls_protocols_that_take_turns_for_every_message(tls, then):
+    from ringloop.tls import SSLTransport
     # A header protocol, a body protocol, a header protocol ...: how many
     # messages one read holds is up to the peer.
     server_ctx, client_ctx = tls
@@ -766,6 +767,7 @@ def test_out_of_descriptors_backs_off_and_recovers(backend):
 
 # -- the package -------------------------------------------------------------------
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_install_and_debug_environment():
     out = script("""
         import asyncio, ringloop
@@ -784,6 +786,7 @@ def test_install_and_debug_environment():
     loop.close()
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_python_m_ringloop_says_what_this_system_gets():
     proc = subprocess.run([sys.executable, "-m", "ringloop"], capture_output=True, text=True, timeout=60,
                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})

@@ -13,7 +13,14 @@ def main():
           f"{' (free-threaded)' if not getattr(sys, '_is_gil_enabled', lambda: True)() else ''}, "
           f"{platform.system()} {platform.release()} {platform.machine()}")
     if not ringloop.NATIVE:
-        print("engine: none for this system; new_event_loop() returns asyncio's loop")
+        forced = os.environ.get("RINGLOOP_BACKEND")
+        if forced:
+            print(f"RINGLOOP_BACKEND={forced} (ignored on this system)")
+        loop = ringloop.new_event_loop()
+        try:
+            print(f"engine: none for this system; new_event_loop() returns asyncio's loop ({type(loop).__name__})")
+        finally:
+            loop.close()
         return
     from ringloop._core import uring_probe
 
@@ -56,7 +63,7 @@ def main():
         flags = loop._core._ring_flags()
         if flags is not None:
             features = flags[0]
-            no_iowait = bool(features & (1 << 16))
+            no_iowait = bool(features & (1 << 17))
             print(f"IORING_FEAT_NO_IOWAIT: {'yes' if no_iowait else 'no'}")
     finally:
         loop.close()

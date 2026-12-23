@@ -273,7 +273,7 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
             self._buffer.clear()
             self._loop.remove_writer(self._fileno)
             self._maybe_resume()
-            if self._closing and not self._conn_lost:
+            if not self._buffer and self._closing and not self._conn_lost:
                 self._remove_close_watch()
                 self._conn_lost += 1
                 self._loop.call_soon(self._call_connection_lost, None)
@@ -392,7 +392,7 @@ class ProcessTransport(asyncio.SubprocessTransport):
         self._protocol = protocol
         self._closed = False
         self._returncode = None
-        self._exit_waiters = []
+        self._exit_waiters = set()
         self._pending_calls = collections.deque()
         self._pipes = {}
         self._finished = False
@@ -410,15 +410,44 @@ class ProcessTransport(asyncio.SubprocessTransport):
         self._pid = self._proc.pid
         self._extra["subprocess"] = self._proc
         try:
-            self._pidfd = os.pidfd_open(self._pid)
-        except (AttributeError, OSError):
-            # No pidfd (Linux before 5.3, or out of descriptors): wait for
-            # the child in a thread instead.
-            threading.Thread(target=self._wait_in_thread, args=(self._proc,),
-                             name=f"ringloop-waitpid-{self._pid}", daemon=True).start()
-        else:
-            loop.add_reader(self._pidfd, self._on_exit)
-        self._connect_task = loop.create_task(self._connect_pipes(waiter))
+            try:
+                self._pidfd = os.pidfd_open(self._pid)
+            except (AttributeError, OSError):
+                # No pidfd (Linux before 5.3, or out of descriptors): wait for
+                # the child in a thread instead.
+                threading.Thread(target=self._wait_in_thread, args=(self._proc,),
+                                 name=f"ringloop-waitpid-{self._pid}", daemon=True).start()
+            else:
+                loop.add_reader(self._pidfd, self._on_exit)
+            self._connect_task = loop.create_task(self._connect_pipes(waiter))
+        except BaseException:
+            if self._pidfd >= 0:
+                try:
+                    loop.remove_reader(self._pidfd)
+                except Exception:
+                    pass
+                try:
+                    os.close(self._pidfd)
+                except OSError:
+                    pass
+                self._pidfd = -1
+            for raw_pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if raw_pipe is not None:
+                    try:
+                        raw_pipe.close()
+                    except OSError:
+                        pass
+            if self._proc.poll() is None:
+                try:
+                    self._proc.kill()
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    self._proc.wait()
+                except OSError:
+                    pass
+            self._closed = True
+            raise
 
     def _wait_in_thread(self, proc):
         # Wait without reaping (WNOWAIT) so the PID stays reserved until
@@ -510,10 +539,11 @@ class ProcessTransport(asyncio.SubprocessTransport):
         self._returncode = proc.wait()
         self._call(self._protocol.process_exited)
         self._try_finish()  # first, as asyncio: connection_lost() runs before a waiting task
-        for waiter in self._exit_waiters:
-            if not waiter.cancelled():
-                waiter.set_result(self._returncode)
-        self._exit_waiters = None
+        waiters, self._exit_waiters = self._exit_waiters, None
+        if waiters is not None:
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.set_result(self._returncode)
 
     def _try_finish(self):
         if self._returncode is None or self._finished:
@@ -534,8 +564,12 @@ class ProcessTransport(asyncio.SubprocessTransport):
         if self._returncode is not None:
             return self._returncode
         waiter = self._loop.create_future()
-        self._exit_waiters.append(waiter)
-        return await waiter
+        self._exit_waiters.add(waiter)
+        try:
+            return await waiter
+        finally:
+            if self._exit_waiters is not None:
+                self._exit_waiters.discard(waiter)
 
     def get_pid(self):
         return self._pid
@@ -552,7 +586,7 @@ class ProcessTransport(asyncio.SubprocessTransport):
             raise ProcessLookupError()
         # As asyncio: nothing happens if the child has exited and only
         # connection_lost() is still to come (a grandchild holds a pipe).
-        if self._returncode is None:
+        if self._returncode is None and self._proc.returncode is None:
             # Not Popen.send_signal(), which may take the exit status first.
             try:
                 os.kill(self._pid, signal)
@@ -583,9 +617,18 @@ class ProcessTransport(asyncio.SubprocessTransport):
         connect_task = getattr(self, "_connect_task", None)
         if connect_task is not None and not connect_task.done():
             connect_task.cancel()
+        loop_closed = self._loop.is_closed()
         for proto in self._pipes.values():
             if proto is not None and proto.pipe is not None:
-                proto.pipe.close()
+                if not loop_closed:
+                    proto.pipe.close()
+                elif getattr(proto.pipe, "_pipe", None) is not None:
+                    try:
+                        proto.pipe._pipe.close()
+                    except OSError:
+                        pass
+                    proto.pipe._pipe = None
+                    proto.pipe._fileno = -1
         if self._proc is not None and self._returncode is None and self._proc.poll() is None:
             try:
                 self._proc.kill()
@@ -825,6 +868,13 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
     def _call_connection_lost(self, exc):
         if self._sock is None:
             return
+        if self._writer_added:
+            self._writer_added = False
+            if not self._loop.is_closed():
+                self._loop.remove_writer(self._fileno)
+        if self._buffer:
+            self._buffer.clear()
+            self._buffer_size = 0
         try:
             self._protocol.connection_lost(exc)
         finally:
@@ -967,7 +1017,7 @@ class ExtrasMixin:
             raise
         except BaseException:
             transport.close()
-            await transport._wait()
+            await asyncio.shield(transport._wait())
             raise
         finally:
             waiter = None  # the exception's traceback holds this frame: no cycle through the future
@@ -1017,6 +1067,7 @@ class ExtrasMixin:
     async def create_datagram_endpoint(
             self, protocol_factory, local_addr=None, remote_addr=None, *, family=0,
             proto=0, flags=0, reuse_port=None, allow_broadcast=None, sock=None):
+        created_sock = sock is None
         if sock is not None:
             if sock.type == socket.SOCK_STREAM:
                 raise ValueError(f"A datagram socket was expected, got {sock!r}")
@@ -1091,9 +1142,14 @@ class ExtrasMixin:
                     break
             else:
                 raise errors[0]
-        protocol = protocol_factory()
-        waiter = self.create_future()
-        transport = DatagramTransport(self, sock, protocol, address, waiter)
+        try:
+            protocol = protocol_factory()
+            waiter = self.create_future()
+            transport = DatagramTransport(self, sock, protocol, address, waiter)
+        except BaseException:
+            if created_sock:
+                sock.close()
+            raise
         try:
             await waiter
         except BaseException:

@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   tests:
     runs-on: ubuntu-24.04
@@ -15,8 +18,8 @@ jobs:
         # "t": the free-threaded builds. The extension must keep the GIL off.
         python: ["3.14", "3.14t", "3.15", "3.15t"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install
@@ -39,8 +42,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Install
@@ -65,8 +68,8 @@ jobs:
       matrix:
         kernel: ["v6.1.192", "v6.6.162", "v6.12.117"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Install
@@ -97,28 +100,50 @@ jobs:
           grep -q '^suite-passed-in-vm' vm.log
 
   # Systems without the engine: the package installs (from source, no
-  # extension) and hands out asyncio's loop.
+  # extension), hands out asyncio's loop, and passes the fallback + typing tests.
+  # One runner per OS avoids macOS arm64 queue starvation across matrix cells.
   fallback:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-        python: ["3.14", "3.15"]
+        os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
-      - run: python -m pip install .
-      - run: python tests/fallback_check.py
-      - run: python -m ringloop
+          python-version: "3.14"
+      - name: Test Python 3.14
+        run: |
+          python -m pip install -e . --group test
+          python tests/fallback_check.py
+          python -m ringloop
+          python -m pytest -q -rs -W error::RuntimeWarning
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14t"
+      - name: Test Python 3.14t
+        run: |
+          python -m pip install -e . pytest pytest-timeout
+          python tests/fallback_check.py
+          python -m ringloop
+          python -m pytest -q -W error::RuntimeWarning
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - name: Test Python 3.15
+        run: |
+          python -m pip install -e . pytest pytest-timeout
+          python tests/fallback_check.py
+          python -m ringloop
+          python -m pytest -q -W error::RuntimeWarning
 
   abi:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cc -fsyntax-only -std=gnu11 -Wall -Wextra -Werror -Isrc/ringloop tests/abi_check.c
       - run: cc -fsyntax-only -std=gnu11 -Wall -Wextra -Werror -Wno-unused-function -x c -Isrc/ringloop - <<< '#include "ll_uring.h"'
 
@@ -128,8 +153,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Install
@@ -149,8 +174,8 @@ jobs:
         python: ["3.14", "3.14t", "3.15", "3.15t"]
         backend: [uring, epoll]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install
@@ -171,10 +196,10 @@ jobs:
   # Memory errors in the C and Cython code: AddressSanitizer and UBSan.
   sanitizers:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Build with sanitizers
@@ -188,5 +213,4 @@ jobs:
         run: |
           LD_PRELOAD=$(gcc -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0 \
           PYTHONMALLOC=malloc python -m pytest -q -p no:cacheprovider \
-            tests/test_loop.py tests/test_robustness.py tests/test_asyncio_compat.py \
-            tests/test_hardening.py tests/test_threads.py tests/test_audit_regressions.py
+            --ignore=tests/test_frameworks.py --ignore=tests/test_typing.py

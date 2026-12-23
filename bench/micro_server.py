@@ -16,7 +16,7 @@ of pure-Python arithmetic per request, to stand in for an application.
 of inside the read callback, which is what ringloop's end-of-turn flush does
 on its own (see results/stario-2026-11-12/README.md).
 
-`--loop`: ringloop, uvloop, rloop or asyncio. RINGLOOP_BACKEND picks the
+`--loop`: ringloop, uvloop, zuvloop, rloop or asyncio. RINGLOOP_BACKEND picks the
 ringloop backend.
 """
 import argparse
@@ -121,13 +121,18 @@ def loop_factory():
     if args.loop == "uvloop":
         import uvloop
         return uvloop.new_event_loop()
+    if args.loop == "zuvloop":
+        import zuvloop
+        return zuvloop.new_event_loop()
     if args.loop == "rloop":
         import rloop
         return rloop.new_event_loop()
     if args.loop == "ringloop":
         import ringloop
         return ringloop.new_event_loop()
-    return asyncio.new_event_loop()
+    if args.loop == "asyncio":
+        return asyncio.new_event_loop()
+    raise SystemExit(f"unknown loop: {args.loop!r}")
 
 
 def run():

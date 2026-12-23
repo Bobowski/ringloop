@@ -212,33 +212,46 @@ def test_pause_reading_after_close(backend, tls, secure, paused_before, size):  
 
 def test_nothing_scheduled_runs_in_a_forked_child(backend):
     # The fork happens inside the I/O part of a turn, with a timer due.
-    ran = []
-    pids = []
+    # Run in a fresh single-threaded subprocess so fork() never inherits threads.
+    import subprocess
+    import sys
+    import textwrap
 
-    class Protocol(Recorder):
-        def data_received(self, data):
-            loop.call_soon(ran.append, "call_soon")
-            time.sleep(0.03)
-            pids.append(os.fork())
+    code = textwrap.dedent(f"""
+        import asyncio, os, socket, time, ringloop
+        srv = socket.create_server(("127.0.0.1", 0))
+        ours = socket.create_connection(srv.getsockname())
+        peer, _ = srv.accept()
+        srv.close()
+        ours.setblocking(False)
+        ran = []
+        pids = []
 
-    ours, peer = tcp_pair()
-    ours.setblocking(False)
-    loop = ringloop.new_event_loop(backend=backend)
-    parent = os.getpid()
-    try:
-        loop.run_until_complete(loop.create_connection(Protocol, sock=ours))
-        peer.sendall(b"x")
-        loop.call_later(0.02, ran.append, "timer")
-        loop.call_later(0.05, loop.stop)
-        loop.run_forever()
-    finally:
-        if os.getpid() != parent:
-            os._exit(len(ran))
-    _, status = os.waitpid(pids[0], 0)
-    assert os.waitstatus_to_exitcode(status) == 0
-    assert ran == ["call_soon", "timer"]
-    peer.close()
-    loop.close()
+        class Protocol(asyncio.Protocol):
+            def data_received(self, data):
+                loop.call_soon(ran.append, "call_soon")
+                time.sleep(0.03)
+                pids.append(os.fork())
+
+        loop = ringloop.new_event_loop(backend={backend!r})
+        parent = os.getpid()
+        try:
+            loop.run_until_complete(loop.create_connection(Protocol, sock=ours))
+            peer.sendall(b"x")
+            loop.call_later(0.02, ran.append, "timer")
+            loop.call_later(0.05, loop.stop)
+            loop.run_forever()
+        finally:
+            if os.getpid() != parent:
+                os._exit(len(ran))
+        _, status = os.waitpid(pids[0], 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert ran == ["call_soon", "timer"], ran
+        peer.close()
+        loop.close()
+    """)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize("where", ["factory", "get_buffer", "resume_writing"])
@@ -247,63 +260,72 @@ def test_a_child_forked_in_a_callback_returns_from_it(backend, where):
     # the callback must not touch them any more.
     if where == "resume_writing" and backend == "epoll":
         pytest.skip("under epoll the last flush has no protocol to resume")
-    parent = os.getpid()
-    pids = []
+    import subprocess
+    import sys
+    import textwrap
 
-    def fork(place):
-        if place == where and not pids:
-            pids.append(os.fork())
+    code = textwrap.dedent(f"""
+        import asyncio, contextlib, os, socket, ringloop
+        where = {where!r}
+        parent = os.getpid()
+        pids = []
 
-    class Protocol(asyncio.BufferedProtocol):
-        def connection_made(self, transport):
-            self.transport = transport
+        def fork(place):
+            if place == where and not pids:
+                pids.append(os.fork())
 
-        def get_buffer(self, sizehint):
-            fork("get_buffer")
-            return bytearray(100)
+        class Protocol(asyncio.BufferedProtocol):
+            def connection_made(self, transport):
+                self.transport = transport
 
-        def buffer_updated(self, nbytes):
+            def get_buffer(self, sizehint):
+                fork("get_buffer")
+                return bytearray(100)
+
+            def buffer_updated(self, nbytes):
+                loop.stop()
+
+            def resume_writing(self):
+                fork("resume_writing")
+
+        def factory():
+            fork("factory")
+            return Protocol()
+
+        def fill_and_empty(transport, peer):
+            transport.set_write_buffer_limits(1000, 1000)
+            transport.write(b"x" * 1_000_000)
+            while transport.get_write_buffer_size() > 1000:
+                with contextlib.suppress(BlockingIOError):
+                    while peer.recv(1 << 20):
+                        pass
+                transport.write(b"y")
             loop.stop()
 
-        def resume_writing(self):
-            fork("resume_writing")
-
-    def factory():
-        fork("factory")
-        return Protocol()
-
-    def fill_and_empty(transport, peer):
-        # Leaves resume_writing() to the flush after the last turn.
-        transport.set_write_buffer_limits(1000, 1000)
-        transport.write(b"x" * 1_000_000)
-        while transport.get_write_buffer_size() > 1000:
-            with contextlib.suppress(BlockingIOError):
-                while peer.recv(1 << 20):
-                    pass
-            transport.write(b"y")
-        loop.stop()
-
-    loop = ringloop.new_event_loop(backend=backend)
-    try:
-        server = loop.run_until_complete(loop.create_server(factory, HOST, 0))
-        peer = socket.create_connection(server.sockets[0].getsockname())
-        if where == "resume_writing":
-            ours, theirs = socket.socketpair()
-            theirs.setblocking(False)
-            transport, _ = loop.run_until_complete(loop.create_connection(Protocol, sock=ours))
-            loop.call_soon(fill_and_empty, transport, theirs)
-            loop.run_forever()
-        else:
-            peer.sendall(b"hello")
-            loop.run_forever()
-    finally:
-        if os.getpid() != parent:
-            os._exit(0)
-    _, status = os.waitpid(pids[0], 0)
-    assert os.waitstatus_to_exitcode(status) == 0
-    server.close()
-    peer.close()
-    loop.close()
+        loop = ringloop.new_event_loop(backend={backend!r})
+        try:
+            server = loop.run_until_complete(loop.create_server(factory, "127.0.0.1", 0))
+            peer = socket.create_connection(server.sockets[0].getsockname())
+            if where == "resume_writing":
+                ours, theirs = socket.socketpair()
+                theirs.setblocking(False)
+                transport, _ = loop.run_until_complete(loop.create_connection(Protocol, sock=ours))
+                loop.call_soon(fill_and_empty, transport, theirs)
+                loop.run_forever()
+            else:
+                peer.sendall(b"hello")
+                loop.run_forever()
+        finally:
+            if os.getpid() != parent:
+                os._exit(0)
+        _, status = os.waitpid(pids[0], 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        server.close()
+        peer.close()
+        loop.close()
+    """)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_a_finalizer_may_change_the_watches_of_the_descriptor_being_removed(backend):

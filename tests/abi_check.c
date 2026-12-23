@@ -19,6 +19,7 @@ SAME_FIELD(ll_sqe, opcode, io_uring_sqe, opcode);
 SAME_FIELD(ll_sqe, flags, io_uring_sqe, flags);
 SAME_FIELD(ll_sqe, ioprio, io_uring_sqe, ioprio);
 SAME_FIELD(ll_sqe, fd, io_uring_sqe, fd);
+SAME_FIELD(ll_sqe, off, io_uring_sqe, addr2);
 SAME_FIELD(ll_sqe, addr, io_uring_sqe, addr);
 SAME_FIELD(ll_sqe, len, io_uring_sqe, len);
 SAME_FIELD(ll_sqe, op_flags, io_uring_sqe, msg_flags);
@@ -34,12 +35,14 @@ SAME_FIELD(ll_cqe, res, io_uring_cqe, res);
 SAME_FIELD(ll_cqe, flags, io_uring_cqe, flags);
 
 SAME_SIZE(ll_params, io_uring_params);
+SAME_FIELD(ll_params, sq_entries, io_uring_params, sq_entries);
 SAME_FIELD(ll_params, cq_entries, io_uring_params, cq_entries);
 SAME_FIELD(ll_params, flags, io_uring_params, flags);
 SAME_FIELD(ll_params, features, io_uring_params, features);
 SAME_FIELD(ll_params, sq_off.head, io_uring_params, sq_off.head);
 SAME_FIELD(ll_params, sq_off.tail, io_uring_params, sq_off.tail);
 SAME_FIELD(ll_params, sq_off.ring_mask, io_uring_params, sq_off.ring_mask);
+SAME_FIELD(ll_params, sq_off.flags, io_uring_params, sq_off.flags);
 SAME_FIELD(ll_params, sq_off.array, io_uring_params, sq_off.array);
 SAME_FIELD(ll_params, cq_off.head, io_uring_params, cq_off.head);
 SAME_FIELD(ll_params, cq_off.tail, io_uring_params, cq_off.tail);
@@ -56,6 +59,7 @@ SAME_SIZE(ll_buf_reg, io_uring_buf_reg);
 SAME_FIELD(ll_buf_reg, ring_addr, io_uring_buf_reg, ring_addr);
 SAME_FIELD(ll_buf_reg, ring_entries, io_uring_buf_reg, ring_entries);
 SAME_FIELD(ll_buf_reg, bgid, io_uring_buf_reg, bgid);
+SAME_FIELD(ll_buf_reg, resv, io_uring_buf_reg, resv);
 
 SAME_SIZE(ll_getevents_arg, io_uring_getevents_arg);
 SAME_FIELD(ll_getevents_arg, ts, io_uring_getevents_arg, ts);
@@ -75,6 +79,9 @@ SAME(LL_SQ_CQ_OVERFLOW, IORING_SQ_CQ_OVERFLOW);
 SAME(LL_SQ_TASKRUN, IORING_SQ_TASKRUN);
 SAME(LL_SETUP_SINGLE_ISSUER, IORING_SETUP_SINGLE_ISSUER);
 SAME(LL_SETUP_DEFER_TASKRUN, IORING_SETUP_DEFER_TASKRUN);
+#ifdef IORING_SETUP_NO_SQARRAY  /* 6.6 headers */
+SAME(LL_SETUP_NO_SQARRAY, IORING_SETUP_NO_SQARRAY);
+#endif
 SAME(LL_FEAT_SINGLE_MMAP, IORING_FEAT_SINGLE_MMAP);
 SAME(LL_ENTER_GETEVENTS, IORING_ENTER_GETEVENTS);
 SAME(LL_ENTER_EXT_ARG, IORING_ENTER_EXT_ARG);

@@ -112,6 +112,7 @@ struct ll_timespec {            /* struct __kernel_timespec */
 #define LL_SETUP_TASKRUN_FLAG (1U << 9)     /* 5.19 */
 #define LL_SETUP_SINGLE_ISSUER (1U << 12)   /* 6.0 */
 #define LL_SETUP_DEFER_TASKRUN (1U << 13)   /* 6.1 */
+#define LL_SETUP_NO_SQARRAY (1U << 16)      /* 6.6 */
 #define LL_FEAT_SINGLE_MMAP (1U << 0)
 #define LL_FEAT_NO_IOWAIT (1U << 17)       /* 6.15 */
 

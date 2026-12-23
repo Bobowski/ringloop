@@ -4,7 +4,10 @@ import asyncio
 import errno
 import gc
 import os
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None
 import socket
 import ssl
 import subprocess
@@ -111,6 +114,8 @@ ENTER_NO_IOWAIT = 1 << 7    # IORING_ENTER_NO_IOWAIT; an older kernel refuses it
 
 
 def _uring_or_skip():
+    if not ringloop.NATIVE:
+        pytest.skip("native ringloop engine requires Linux")
     loop = ringloop.new_event_loop(backend="auto")
     try:
         if loop.backend != "uring":
@@ -1326,27 +1331,38 @@ def test_server_closed_by_the_first_of_many_connections(backend):
 def test_out_of_descriptors_among_many_connections(backend):
     # The accept that fails is one of a run: accepting stops for a second,
     # with one report, and then goes on with the connections that wait.
-    async def main():
-        loop = asyncio.get_running_loop()
-        reports = []
-        loop.set_exception_handler(lambda loop, context: reports.append(context))
-        server, port = await serve(Recorder)
-        socks = [socket.create_connection((HOST, port)) for _ in range(20)]
-        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (max(s.fileno() for s in socks) + 6, limits[1]))
-        try:
-            await asyncio.sleep(0.5)
-        finally:
-            resource.setrlimit(resource.RLIMIT_NOFILE, limits)
-        assert [context["exception"].errno for context in reports] == [errno.EMFILE]
-        early = len(server._clients)
-        assert 0 < early < 20
-        await asyncio.sleep(0.2)
-        assert len(server._clients) == early  # still backing off
-        await asyncio.sleep(0.6)
-        assert len(server._clients) == 20 and len(reports) == 1
-        for sock in socks:
-            sock.close()
-        server.close()
+    # Run in a subprocess so lowering RLIMIT_NOFILE cannot disturb other tests.
+    script = textwrap.dedent(f"""
+        import asyncio, errno, resource, socket, ringloop
 
-    run(main(), backend)
+        class Recorder(asyncio.Protocol):
+            pass
+
+        async def main():
+            loop = asyncio.get_running_loop()
+            reports = []
+            loop.set_exception_handler(lambda loop, context: reports.append(context))
+            server = await loop.create_server(Recorder, {HOST!r}, 0)
+            port = server.sockets[0].getsockname()[1]
+            socks = [socket.create_connection(({HOST!r}, port)) for _ in range(20)]
+            limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (max(s.fileno() for s in socks) + 6, limits[1]))
+            try:
+                await asyncio.sleep(0.5)
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+            assert [context["exception"].errno for context in reports] == [errno.EMFILE], reports
+            early = len(server._clients)
+            assert 0 < early < 20, early
+            await asyncio.sleep(0.2)
+            assert len(server._clients) == early
+            await asyncio.sleep(0.6)
+            assert len(server._clients) == 20 and len(reports) == 1
+            for sock in socks:
+                sock.close()
+            server.close()
+
+        ringloop.run(asyncio.wait_for(main(), 30), backend={backend!r})
+    """)
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
