@@ -915,7 +915,7 @@ def test_a_server_cannot_start_on_a_closed_loop(backend):
     ("::1", None, 0, (socket.AF_INET6, ("::1", 0, 0, 0))),
     ("::1", 80, socket.AF_INET, None),
     ("127.0.0.1", 80, socket.AF_INET6, None),
-    ("127.0.0.1", 80, socket.AF_UNIX, None),
+    ("127.0.0.1", 80, getattr(socket, "AF_UNIX", -1), None),
     ("127.0.0.1", "http", 0, None),
     ("fe80::1%lo", 80, 0, None),     # a scope needs the resolver
     ("127.1", 80, 0, None),

@@ -371,23 +371,28 @@ def test_cross_thread_stop_never_stops_subsequent_run(backend):
     loop = ringloop.new_event_loop(backend=backend)
     try:
         for _ in range(30):
-            started = threading.Event()
+            in_batch = threading.Event()
+            stop_posted = threading.Event()
 
             def stopper():
-                started.wait()
+                in_batch.wait()
+                # Posted while the loop is actively running batch (before trigger calls stop()).
                 loop.stop()
+                stop_posted.set()
 
             th = threading.Thread(target=stopper)
             th.start()
 
             def trigger():
-                started.set()
+                in_batch.set()
+                stop_posted.wait(5)
+                # Loop thread stops on the same turn, leaving the cross-thread stop handle in inbox.
                 loop.stop()
 
             loop.call_soon(trigger)
             loop.run_forever()
             th.join(5)
-            # Subsequent run_until_complete must finish normally, never stopped by a stale handle.
+            # Subsequent run_until_complete must finish normally, never stopped by the stale inbox handle.
             assert loop.run_until_complete(asyncio.sleep(0.001, "ok")) == "ok"
     finally:
         loop.close()
@@ -444,26 +449,31 @@ def test_tls_callback_ssl_exception_not_swallowed_and_buffers_drained(backend, t
 
     async def main():
         loop = asyncio.get_running_loop()
-        errors = []
-        loop.set_exception_handler(lambda l, ctx: errors.append(ctx))
+        for exc_cls in (ssl.SSLZeroReturnError, ssl.SSLWantReadError):
+            srv_protos = []
 
-        class RaisingProto(Recorder):
-            def data_received(self, data):
-                raise ssl.SSLZeroReturnError("user raised")
+            class RaisingProto(Recorder):
+                def data_received(self, data):
+                    raise exc_cls("user raised")
 
-        server, port = await serve(RaisingProto, ssl=server_ctx)
-        t_cli, p_cli = await loop.create_connection(
-            Recorder, HOST, port, ssl=client_ctx, server_hostname="localhost"
-        )
-        try:
-            t_cli.write(b"hello")
-            await asyncio.wait_for(p_cli.lost, 5)
-            await settle()
-            assert any(isinstance(e.get("exception"), ssl.SSLZeroReturnError) for e in errors)
-            assert t_cli.get_write_buffer_size() == 0
-        finally:
-            server.close()
-            await server.wait_closed()
+            def srv_factory():
+                p = RaisingProto()
+                srv_protos.append(p)
+                return p
+
+            server, port = await serve(srv_factory, ssl=server_ctx)
+            t_cli, p_cli = await loop.create_connection(
+                Recorder, HOST, port, ssl=client_ctx, server_hostname="localhost"
+            )
+            try:
+                t_cli.write(b"hello")
+                await asyncio.wait_for(p_cli.lost, 5)
+                srv_exc = await asyncio.wait_for(srv_protos[0].lost, 5)
+                assert isinstance(srv_exc, exc_cls)
+                assert t_cli.get_write_buffer_size() == 0
+            finally:
+                server.close()
+                await server.wait_closed()
 
     run(main(), backend)
 
@@ -515,7 +525,7 @@ def test_tls_limits_before_connection_made(backend, tls):
     _, client_ctx = tls
     loop = ringloop.new_event_loop(backend=backend)
     try:
-        t = SSLTransport(loop, asyncio.Protocol(), client_ctx)
+        t = SSLTransport(loop, asyncio.Protocol(), client_ctx, server_hostname="localhost")
         t.set_write_buffer_limits(high=8192, low=2048)
         assert t.get_write_buffer_limits() == (2048, 8192)
         with pytest.raises(ValueError):
@@ -531,8 +541,6 @@ def test_numeric_addrinfo_strict_validation():
 
     assert numeric_addrinfo("127.0.0.1", 80, 0, socket.SOCK_STREAM, socket.IPPROTO_UDP) is None
     assert numeric_addrinfo("127.0.0.1", 80, 0, socket.SOCK_DGRAM, socket.IPPROTO_TCP) is None
-    assert numeric_addrinfo("127.0.0.1", -1, 0, socket.SOCK_STREAM, 0) is None
-    assert numeric_addrinfo("127.0.0.1", 70000, 0, socket.SOCK_STREAM, 0) is None
     assert numeric_addrinfo("127.0.0.1", True, 0, socket.SOCK_STREAM, 0) is None
     assert numeric_addrinfo("127.0.0.1", 80.5, 0, socket.SOCK_STREAM, 0) is None
     assert numeric_addrinfo("127.0.0.1", " 80 ", 0, socket.SOCK_STREAM, 0) is None

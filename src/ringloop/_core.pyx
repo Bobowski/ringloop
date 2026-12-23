@@ -2543,8 +2543,6 @@ def numeric_addrinfo(host, port, family, type, proto):
             port = int(port)
         except (TypeError, ValueError):
             return None  # a service name
-        if port < 0 or port > 65535:
-            return None
     if af == AF_INET6:
         return _socket.AF_INET6, type, proto, "", (host, port, 0, 0)
     return _socket.AF_INET, type, proto, "", (host, port)
@@ -4038,6 +4036,16 @@ cdef class Handle:
     def _run(self):
         self._run_c()
 
+    cdef _report_exception(self, object exc, object cb, tuple args):
+        context = {
+            "message": f"Exception in callback {format_callback(cb, args)}",
+            "exception": exc,
+            "handle": self,
+        }
+        if self.source_traceback:
+            context["source_traceback"] = self.source_traceback
+        self.loop.call_exception_handler(context)
+
     cdef _run_c(self):
         cdef object cb
         cdef tuple args
@@ -4065,44 +4073,7 @@ cdef class Handle:
         except (SystemExit, KeyboardInterrupt):
             raise
         except BaseException as exc:
-            context = {
-                "message": f"Exception in callback {format_callback(cb, args)}",
-                "exception": exc,
-                "handle": self,
-            }
-            if self.source_traceback:
-                context["source_traceback"] = self.source_traceback
-            self.loop.call_exception_handler(context)
-
-    cdef _run_body(self):
-        """Run the callback assuming self.context is already entered."""
-        cdef object cb
-        cdef tuple args
-        cdef Py_ssize_t n
-        with cython.critical_section(self):
-            if self.cancelled_flag:
-                return
-            cb = self.callback
-            args = self.args
-        try:
-            n = PyTuple_GET_SIZE(args)
-            if n == 1:
-                PyObject_CallOneArg(cb, <object>PyTuple_GET_ITEM(args, 0))
-            elif n == 0:
-                PyObject_CallNoArgs(cb)
-            else:
-                PyObject_Call(cb, args, NULL)
-        except (SystemExit, KeyboardInterrupt):
-            raise
-        except BaseException as exc:
-            context = {
-                "message": f"Exception in callback {format_callback(cb, args)}",
-                "exception": exc,
-                "handle": self,
-            }
-            if self.source_traceback:
-                context["source_traceback"] = self.source_traceback
-            self.loop.call_exception_handler(context)
+            self._report_exception(exc, cb, args)
 
 
 cdef class TimerHandle(Handle):
@@ -4800,6 +4771,9 @@ cdef class LoopCore:
         i = 0
         cdef PyObject *ctx
         cdef PyObject *entered = NULL
+        cdef object cb
+        cdef tuple hargs
+        cdef Py_ssize_t nargs
         try:
             if self._debug:
                 while i < n:
@@ -4820,6 +4794,11 @@ cdef class LoopCore:
                     i += 1
                     if h.loop is None or h.cancelled_c():
                         continue
+                    with cython.critical_section(h):
+                        if h.cancelled_flag:
+                            continue
+                        cb = h.callback
+                        hargs = h.args
                     ctx = <PyObject *>h.context if h.context is not None else NULL
                     if ctx != entered:
                         if entered != NULL:
@@ -4830,7 +4809,24 @@ cdef class LoopCore:
                             context_enter(ctx)
                             Py_INCREF(<object>ctx)
                             entered = ctx
-                    h._run_body()
+                    try:
+                        nargs = PyTuple_GET_SIZE(hargs)
+                        if nargs == 1:
+                            PyObject_CallOneArg(cb, <object>PyTuple_GET_ITEM(hargs, 0))
+                        elif nargs == 0:
+                            PyObject_CallNoArgs(cb)
+                        else:
+                            PyObject_Call(cb, hargs, NULL)
+                    except (SystemExit, KeyboardInterrupt):
+                        raise
+                    except BaseException as exc:
+                        # Exit the handle's context BEFORE call_exception_handler(),
+                        # which enters handle.get_context() itself.
+                        if entered != NULL:
+                            context_exit(entered)
+                            Py_DECREF(<object>entered)
+                            entered = NULL
+                        h._report_exception(exc, cb, hargs)
         except BaseException:
             # SystemExit / KeyboardInterrupt: keep what has not run, ahead of
             # anything scheduled meanwhile.
@@ -4840,6 +4836,8 @@ cdef class LoopCore:
             if entered != NULL:
                 context_exit(entered)
                 Py_DECREF(<object>entered)
+            cb = None
+            hargs = None
             h = None
             batch.clear()
 

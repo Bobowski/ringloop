@@ -270,13 +270,14 @@ static struct ll_sqe *ll_get_sqe_slow(ll_ring *r) {
             r->spill_head = 0;
         }
         if (r->spill_n == r->spill_cap) {
-            if (r->spill_cap > UINT_MAX / 2 || (size_t)r->spill_cap > SIZE_MAX / (2 * sizeof *r->spill)) {
+            if (r->spill_cap > UINT_MAX / 2) {
                 r->broken = 1;
                 memset(&r->sink, 0, sizeof r->sink);
                 return &r->sink;
             }
             unsigned cap = r->spill_cap ? r->spill_cap * 2 : 64;
-            void *p = realloc(r->spill, (size_t)cap * sizeof *r->spill);
+            size_t bytes = (size_t)cap * sizeof *r->spill;
+            void *p = (bytes / sizeof *r->spill == cap) ? realloc(r->spill, bytes) : NULL;
             if (!p) {
                 /* Nowhere to keep it. Fail loudly at the next submit instead of
                  * running on with a request missing. */
