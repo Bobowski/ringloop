@@ -101,12 +101,12 @@ jobs:
 
   # Systems without the engine: the package installs (from source, no
   # extension), hands out asyncio's loop, and passes the fallback + typing tests.
-  # One runner per OS avoids macOS arm64 queue starvation across matrix cells.
+  # macos-15-intel avoids GitHub's congested macOS arm64 pool (ringloop is pure Python on macOS).
   fallback:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-latest]
+        os: [macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

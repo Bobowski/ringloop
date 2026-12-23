@@ -6,6 +6,23 @@ The versions follow semantic versioning. The public interface is what
 `python -m ringloop` and `ringloop.pytest_plugin`. Everything else,
 `ringloop._core` included, can change in any release.
 
+## 1.2.2
+
+Fixes:
+
+- C layer (`ll_uring.h`, `ll_sync.h`, `setup.py`): replaced C11 `_Atomic` pointer casts with `__atomic` builtins, guarded `tpidr_el0` assembly to Linux `aarch64`, prevented spill-buffer allocation overflow and duplicate failed submits on `-EINTR`/`-EBUSY`/`-EAGAIN`, fixed `ll_epoll_wait()` millisecond rounding overflow, stopped overriding sanitizer `CFLAGS`, and hid internal symbols with `-fvisibility=hidden`.
+- `Transport`: fixed signed overflow in `_append_bytes()`, finished deferred `close()`/`write_eof()`/`resume_writing()` after a failing `writelines()` rollback, skipped `_flush()`/`_drained()` in `_on_send()` after `lost_scheduled`, kept `EPOLLOUT` from spinning on exceptions in `resume_writing()`, checked descriptor ownership before deleting from `epoll` or cancelling `io_uring` requests by fd after `sock.detach()`, guarded protocol swaps and `os.fork()` inside `get_buffer()`/`__buffer__`, and closed `is_reading()` and `get_extra_info()` races on free-threaded builds.
+- `Core` and `LoopCore`: freed reaped `t.fly` buffers in `Core._close()`, protected live listeners on duplicate sockets in `Core.unlisten()`, checked Python signals after blocking `io_uring_enter` waits, tagged cross-thread `stop()` handles with `run_gen` so stale handles cannot stop a later run, guarded fork inside timer finalizers, and tightened `numeric_addrinfo()` validation.
+- TLS (`_tls.pxi`): tracked `_outgoing_snap` atomically for thread-safe `get_write_buffer_size()`, narrowed `SSLError` catches to `sslobj.read()`, drained BIOs in `connection_lost()`, cleared `_backlog` on `_force_close()`/`_fatal_error()`, and preserved write buffer limits set before `connection_made()`.
+- Python API and extras (`__init__.py`, `__main__.py`, `loop.py`, `extras.py`): delegated `ringloop.run()` to `asyncio.run()`, fixed non-Linux `Server` inheritance from `asyncio.AbstractServer`, validated `backend` values and returned `asyncio.new_event_loop()` on macOS/Windows, fixed the `IORING_FEAT_NO_IOWAIT` bit (`1 << 17`), allowed `ssl=False`, handled 3/4-tuple IPv6 `local_addr`, stopped `create_unix_server()` from unlinking active sockets, fixed `sock_sendall(sock, b"")` validation, removed a Happy Eyeballs reference cycle, and hardened pipe/process/datagram cleanup.
+
+Speed:
+
+- `io_uring`: enabled `IORING_SETUP_NO_SQARRAY` on Linux 6.6+ (with automatic fallback for Linux 6.1–6.5), cached `sq_head` locally, batched provided-buffer `br_tail` publication into `io_uring_enter`, and made `ll_unspill()` O(M) with a `spill_head` cursor.
+- `Transport.writelines()`: added zero-copy scatter-gather `sendmsg()` for up to 15 `bytes` items above threshold.
+- `LoopCore._turn()`: fast-skipped cancelled handles before per-handle critical sections and coalesced `PyContext_Enter`/`PyContext_Exit` across consecutive handles sharing a context.
+- TLS: reused a per-Core 64 KiB scratch buffer for non-buffered TLS reads.
+
 ## 1.2.1
 
 - 1.2.0 did not compile against musl (Alpine Linux), so no package of it was
