@@ -382,10 +382,14 @@ async def main():
         best = None
         for _ in range(args.repeat):
             t0 = clock()
-            n = await case(loop)
+            try:
+                n = await case(loop)
+            except NotImplementedError:
+                best = None
+                break
             ns = (clock() - t0) / n * 1e9
             best = ns if best is None else min(best, ns)
-        out[case.__name__] = round(best, 1)
+        out[case.__name__] = None if best is None else round(best, 1)
     return out
 
 
@@ -393,14 +397,27 @@ if args.loop == "uvloop":
     import uvloop
 
     result = uvloop.run(main())
+elif args.loop == "zuvloop":
+    import zuvloop
+
+    result = zuvloop.run(main())
+elif args.loop == "rloop":
+    import rloop
+
+    result = asyncio.run(main(), loop_factory=rloop.new_event_loop)
 elif args.loop == "ringloop":
     import ringloop
 
     result = ringloop.run(main(), backend=args.backend)
-else:
+elif args.loop == "asyncio":
     result = asyncio.run(main())
+else:
+    raise SystemExit(f"unknown loop: {args.loop!r}")
 if args.json:
     print(json.dumps(result))
 else:
     for name, ns in result.items():
-        print(f"{name:<20}{ns:>10.1f} {'instructions' if args.instructions else 'ns'}/op")
+        if ns is None:
+            print(f"{name:<20}{'n/a':>10}")
+        else:
+            print(f"{name:<20}{ns:>10.1f} {'instructions' if args.instructions else 'ns'}/op")

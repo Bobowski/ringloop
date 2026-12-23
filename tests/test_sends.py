@@ -14,6 +14,8 @@ import threading
 
 import pytest
 
+import ringloop
+
 from .test_bulk_input import tcp_pair
 from .test_loop import Recorder, backend, run, tls  # noqa: F401  (fixtures)
 
@@ -246,6 +248,7 @@ def test_loop_closed_over_a_written_response(backend):
     peer.close()
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_one_turn_per_request():
     async def main():
         loop = asyncio.get_running_loop()

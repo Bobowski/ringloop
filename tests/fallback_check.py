@@ -23,12 +23,24 @@ async def main():
 
 
 assert not ringloop.NATIVE, "this check is for systems without the engine"
+assert issubclass(ringloop.Loop, asyncio.AbstractEventLoop)
+assert issubclass(ringloop.Server, asyncio.AbstractServer)
+assert not issubclass(ringloop.Server, ringloop.Loop)
 stdlib = asyncio.new_event_loop()
 stdlib.close()
 assert type(ringloop.run(main())) is type(stdlib)
 assert type(asyncio.run(main(), loop_factory=ringloop.new_event_loop)) is type(stdlib)
+auto_loop = ringloop.new_event_loop(backend="auto")
+assert type(auto_loop) is type(stdlib)
+auto_loop.close()
 ringloop.install()  # does nothing here
-for refused, error in ((lambda: ringloop.new_event_loop(backend="epoll"), ValueError), (ringloop.Loop, RuntimeError)):
+for refused, error in (
+    (lambda: ringloop.new_event_loop(backend="epoll"), ValueError),
+    (lambda: ringloop.new_event_loop(backend="uring"), ValueError),
+    (lambda: ringloop.new_event_loop(backend="bogus"), ValueError),
+    (ringloop.Loop, RuntimeError),
+    (ringloop.Server, RuntimeError),
+):
     try:
         refused()
     except error:

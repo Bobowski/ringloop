@@ -84,7 +84,7 @@ static inline uint64_t ll_thread_id(void) {
     uint64_t id;
     __asm__("movq %%fs:0, %0" : "=r"(id));
     return id;
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) && defined(__linux__)
     uint64_t id;
     __asm__("mrs %0, tpidr_el0" : "=r"(id));
     return id;

@@ -292,28 +292,49 @@ def test_loop_close_lets_go(backend):
 
 
 def test_a_forked_child_can_close_the_listening_socket(backend):
-    import ringloop
+    import subprocess
+    import sys
+    import textwrap
 
-    loop = ringloop.new_event_loop(backend=backend)
-    lsock, lnumber, _ = listening()
-    stream, peer = stream_pair("tcp")
-    number = stream.fileno()
-    loop.run_until_complete(loop.create_server(Recorder, sock=lsock))
-    loop.run_until_complete(loop.create_connection(Recorder, sock=stream))
-    stream.close()
-    pid = os.fork()
-    if pid == 0:
-        try:
-            still = is_open(lnumber) and not is_open(number)
-            lsock.close()
-            os._exit(0 if still and not is_open(lnumber) else 1)
-        finally:
-            os._exit(2)
-    _, status = os.waitpid(pid, 0)
-    assert status == 0
-    assert is_open(lnumber) and is_open(number)
-    loop.close()
-    peer.close()
+    code = textwrap.dedent(f"""
+        import asyncio, errno, os, socket, ringloop
+
+        def is_open(fd):
+            try:
+                os.fstat(fd)
+                return True
+            except OSError as exc:
+                return exc.errno != errno.EBADF
+
+        loop = ringloop.new_event_loop(backend={backend!r})
+        lsock = socket.create_server(("127.0.0.1", 0))
+        lsock.setblocking(False)
+        lnumber = lsock.fileno()
+        srv = socket.create_server(("127.0.0.1", 0))
+        stream = socket.create_connection(srv.getsockname())
+        peer, _ = srv.accept()
+        srv.close()
+        stream.setblocking(False)
+        number = stream.fileno()
+        loop.run_until_complete(loop.create_server(asyncio.Protocol, sock=lsock))
+        loop.run_until_complete(loop.create_connection(asyncio.Protocol, sock=stream))
+        stream.close()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                still = is_open(lnumber) and not is_open(number)
+                lsock.close()
+                os._exit(0 if still and not is_open(lnumber) else 1)
+            finally:
+                os._exit(2)
+        _, status = os.waitpid(pid, 0)
+        assert status == 0
+        assert is_open(lnumber) and is_open(number)
+        loop.close()
+        peer.close()
+    """)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_a_detached_socket_is_not_ours_to_close(backend):

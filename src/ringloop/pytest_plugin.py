@@ -16,7 +16,7 @@ try:
 except RuntimeError:
     # Python 3.16+ removes event loop policies: point asyncio.EventLoop at Loop.
     if ringloop.NATIVE:
-        asyncio.EventLoop = ringloop.Loop
+        setattr(asyncio, "EventLoop", ringloop.Loop)
 
 
 def pytest_report_header(config):

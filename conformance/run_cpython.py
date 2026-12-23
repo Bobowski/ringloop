@@ -114,6 +114,9 @@ def main():
     sys.path.append(args.lib)
     import ringloop
 
+    if not ringloop.NATIVE:
+        raise SystemExit("ringloop conformance suite requires Linux (ringloop.NATIVE is False)")
+
     class Loop(ringloop.Loop):
         def __init__(self, selector=None):  # the suite passes selectors
             super().__init__()

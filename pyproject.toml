@@ -70,7 +70,7 @@ ringloop = ["*.pyx", "*.pxi", "*.h", "*.c"]
 skip = "*_i686"
 # The build containers do not allow io_uring, so this checks that the wheel
 # imports and serves on epoll. The tests workflow covers the rest.
-test-command = "python {project}/conformance/smoke.py"
+test-command = "python -W error::RuntimeWarning {project}/conformance/smoke.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

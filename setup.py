@@ -1,4 +1,5 @@
 import os
+import shlex
 import sys
 
 from setuptools import Extension, setup
@@ -10,11 +11,18 @@ if sys.platform == "linux":
     from Cython.Build import cythonize
 
     debug = os.environ.get("RINGLOOP_DEBUG_BUILD") == "1"
+    user_cflags = shlex.split(os.environ.get("CFLAGS", ""))
+    has_opt = any(flag.startswith("-O") for flag in user_cflags)
+    has_debug = any(flag.startswith("-g") for flag in user_cflags)
     compile_args = ["-std=gnu11"]
     if debug:
         compile_args += ["-O0", "-g3"]
     else:
-        compile_args += ["-O2", "-fno-semantic-interposition", "-g0"]
+        if not has_opt:
+            compile_args.append("-O2")
+        compile_args += ["-fno-semantic-interposition", "-fvisibility=hidden"]
+        if not has_debug:
+            compile_args.append("-g0")
     ext = Extension(
         "ringloop._core",
         ["src/ringloop/_core.pyx"],

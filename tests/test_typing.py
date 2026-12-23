@@ -21,6 +21,7 @@ def test_the_engine_has_a_type_stub():
     assert os.path.exists(STUB)
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_the_stub_declares_only_what_the_engine_has():
     from ringloop import _core
 
@@ -47,6 +48,8 @@ def test_mypy_sees_a_concrete_loop(tmp_path):
         loop = ringloop.Loop()
         reveal_type(loop.backend)
         reveal_type(loop.call_soon(print))
+        reveal_type(ringloop.new_event_loop())
+        reveal_type(ringloop.NATIVE)
         loop.no_such_method()
     """))
     src = os.path.dirname(os.path.dirname(ringloop.__file__))
@@ -62,4 +65,17 @@ def test_mypy_sees_a_concrete_loop(tmp_path):
     assert set(re.findall(r"'(\w+)'", revealed.get("4", ""))) == {"uring", "epoll"}, out
     assert "Any" not in revealed["4"], out
     assert revealed.get("5") == "asyncio.events.Handle", out
+    assert revealed.get("6") == "asyncio.events.AbstractEventLoop", out
+    assert revealed.get("7") in ("bool", "builtins.bool"), out
     assert '"Loop" has no attribute "no_such_method"' in out, out
+
+
+def test_mypy_package_clean_across_platforms():
+    pytest.importorskip("mypy")
+    pkg = os.path.dirname(ringloop.__file__)
+    for plat in ("linux", "darwin", "win32"):
+        proc = subprocess.run(
+            [sys.executable, "-m", "mypy", "--platform", plat, "--no-incremental", pkg],
+            capture_output=True, text=True,
+        )
+        assert proc.returncode == 0, f"mypy --platform {plat} failed:\n{proc.stdout}\n{proc.stderr}"

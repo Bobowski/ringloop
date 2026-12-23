@@ -6,12 +6,15 @@ set -u
 cd "$(dirname "$0")/.."
 PY=${PY:-.venv/bin/python}
 OUT=${OUT:-results/stario-$(date -u +%F)}
+STARIO_CHECKOUT=${STARIO_CHECKOUT:-.deps/stario}
+export STARIO_CHECKOUT
 mkdir -p "$OUT"
-LOOPS="uvloop,ringloop@RINGLOOP_BACKEND=uring,ringloop@RINGLOOP_BACKEND=epoll"
+LOOPS=${LOOPS:-"uvloop,zuvloop,ringloop@RINGLOOP_BACKEND=uring,ringloop@RINGLOOP_BACKEND=epoll"}
 {
   echo "date: $(date -u +%FT%TZ)"; uname -r; nproc; grep -m1 "model name" /proc/cpuinfo
-  $PY -c "import sys, stario, uvloop, ringloop; print(sys.version, 'gil', sys._is_gil_enabled()); print('stario', stario.__version__ if hasattr(stario,'__version__') else '?', 'uvloop', uvloop.__version__)"
-  git rev-parse HEAD; git -C .deps/stario rev-parse HEAD
+  $PY -c "import sys, stario, uvloop, ringloop; print(sys.version, 'gil', sys._is_gil_enabled()); print('stario', getattr(stario,'__version__','?'), 'uvloop', uvloop.__version__, 'ringloop', ringloop.__version__)"
+  $PY -c "import zuvloop; print('zuvloop', getattr(zuvloop, '__version__', '?'))" 2>/dev/null || true
+  git rev-parse HEAD; git -C "$STARIO_CHECKOUT" rev-parse HEAD 2>/dev/null || true
 } > "$OUT/env.txt" 2>&1
 $PY bench/run.py --loops "$LOOPS" --cases plaintext,json,params,validate,yield,sleep,page,page-baked \
   -r 5 -d 4 --json "$OUT/throughput-c128.json" > "$OUT/throughput-c128.txt" 2>&1

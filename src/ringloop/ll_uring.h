@@ -11,7 +11,7 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
-#include <stdatomic.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,12 +33,12 @@ typedef struct {
     unsigned seen_wait_flags;  /* tests: every flag a waiting ll_submit_and_wait passed */
     unsigned seen_nowait_flags; /* tests: likewise, for the calls that do not wait */
     /* submission queue */
-    unsigned *sq_khead, *sq_ktail, *sq_kflags;
-    unsigned sq_mask, sq_entries, sq_tail; /* sq_tail: local, published on submit */
+    uint32_t *sq_khead, *sq_ktail, *sq_kflags;
+    uint32_t sq_mask, sq_entries, sq_head, sq_tail; /* sq_head: cached; sq_tail: local, published on submit */
     struct ll_sqe *sqes;
     /* completion queue */
-    unsigned *cq_khead, *cq_ktail;
-    unsigned cq_mask;
+    uint32_t *cq_khead, *cq_ktail;
+    uint32_t cq_mask;
     struct ll_cqe *cqes;
     /* mappings */
     void *ring_ptr; size_t ring_sz;
@@ -47,10 +47,10 @@ typedef struct {
     /* provided buffers */
     struct ll_buf *br             /* entry 0 also holds the tail */;
     char *buf_mem;
-    unsigned buf_count, buf_size, br_tail;
+    unsigned buf_count, buf_size, br_tail, br_published;
     /* SQEs the submission queue had no room for (see ll_get_sqe) */
     struct ll_sqe *spill;
-    unsigned spill_n, spill_cap;
+    unsigned spill_head, spill_n, spill_cap;
     unsigned long spilled;     /* how many SQEs ever went through the spill */
     int broken;                /* an SQE was lost (out of memory): the ring cannot be trusted */
     struct ll_sqe sink;
@@ -59,12 +59,21 @@ typedef struct {
 } ll_ring;
 
 static inline int ll__enter(ll_ring *r, unsigned submit, unsigned wait, unsigned flags, void *arg, size_t argsz) {
+    /* Publish any returned provided buffers in one release store before entering
+     * the kernel (with DEFER_TASKRUN the kernel only consumes them inside enter). */
+    if (r->br_tail != r->br_published) {
+        __atomic_store_n(&r->br[0].resv, (uint16_t)r->br_tail, __ATOMIC_RELEASE);
+        r->br_published = r->br_tail;
+    }
     r->enters++;
-    return (int)syscall(__NR_io_uring_enter, r->fd, submit, wait, flags, arg, argsz);
+    int rc = (int)syscall(__NR_io_uring_enter, r->fd, submit, wait, flags, arg, argsz);
+    /* Without SQPOLL the kernel only advances sq_khead inside io_uring_enter. */
+    r->sq_head = __atomic_load_n(r->sq_khead, __ATOMIC_ACQUIRE);
+    return rc;
 }
 
 static inline unsigned ll_sq_pending(ll_ring *r) {
-    return r->sq_tail - atomic_load_explicit((_Atomic unsigned *)r->sq_khead, memory_order_acquire);
+    return r->sq_tail - r->sq_head;
 }
 
 static inline void ll_buf_return(ll_ring *r, unsigned bid) {
@@ -73,7 +82,6 @@ static inline void ll_buf_return(ll_ring *r, unsigned bid) {
     b->len = r->buf_size;
     b->bid = (uint16_t)bid;
     r->br_tail++;
-    atomic_store_explicit((_Atomic unsigned short *)&r->br[0].resv, (unsigned short)r->br_tail, memory_order_release);
 }
 
 static inline char *ll_buf_ptr(ll_ring *r, unsigned bid) {
@@ -113,9 +121,17 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
     ll_init_step = "io_uring_setup";
     memset(&p, 0, sizeof p);
     p.flags = LL_SETUP_SINGLE_ISSUER | LL_SETUP_DEFER_TASKRUN | LL_SETUP_TASKRUN_FLAG
-            | LL_SETUP_SUBMIT_ALL | LL_SETUP_CQSIZE | LL_SETUP_CLAMP;
+            | LL_SETUP_SUBMIT_ALL | LL_SETUP_CQSIZE | LL_SETUP_CLAMP | LL_SETUP_NO_SQARRAY;
     p.cq_entries = entries * 4;
     r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+    if (r->fd < 0 && errno == EINVAL) {
+        /* Linux 6.1 to 6.5 do not know IORING_SETUP_NO_SQARRAY: retry without it. */
+        memset(&p, 0, sizeof p);
+        p.flags = LL_SETUP_SINGLE_ISSUER | LL_SETUP_DEFER_TASKRUN | LL_SETUP_TASKRUN_FLAG
+                | LL_SETUP_SUBMIT_ALL | LL_SETUP_CQSIZE | LL_SETUP_CLAMP;
+        p.cq_entries = entries * 4;
+        r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
+    }
     if (r->fd < 0) return -errno;
     r->flags = p.flags;
     r->features = p.features;
@@ -145,17 +161,20 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
     if ((void *)r->sqes == MAP_FAILED) goto fail;
 
     char *sq = r->ring_ptr, *cq = r->cq_ptr;
-    r->sq_khead = (unsigned *)(sq + p.sq_off.head);
-    r->sq_ktail = (unsigned *)(sq + p.sq_off.tail);
-    r->sq_kflags = (unsigned *)(sq + p.sq_off.flags);
-    r->sq_mask = *(unsigned *)(sq + p.sq_off.ring_mask);
+    r->sq_khead = (uint32_t *)(sq + p.sq_off.head);
+    r->sq_ktail = (uint32_t *)(sq + p.sq_off.tail);
+    r->sq_kflags = (uint32_t *)(sq + p.sq_off.flags);
+    r->sq_mask = *(uint32_t *)(sq + p.sq_off.ring_mask);
     r->sq_entries = p.sq_entries;
-    unsigned *array = (unsigned *)(sq + p.sq_off.array);
-    for (unsigned i = 0; i < p.sq_entries; i++) array[i] = i;
-    r->sq_tail = *r->sq_ktail;
-    r->cq_khead = (unsigned *)(cq + p.cq_off.head);
-    r->cq_ktail = (unsigned *)(cq + p.cq_off.tail);
-    r->cq_mask = *(unsigned *)(cq + p.cq_off.ring_mask);
+    if (!(p.flags & LL_SETUP_NO_SQARRAY)) {
+        uint32_t *array = (uint32_t *)(sq + p.sq_off.array);
+        for (uint32_t i = 0; i < p.sq_entries; i++) array[i] = i;
+    }
+    r->sq_head = __atomic_load_n(r->sq_khead, __ATOMIC_RELAXED);
+    r->sq_tail = __atomic_load_n(r->sq_ktail, __ATOMIC_RELAXED);
+    r->cq_khead = (uint32_t *)(cq + p.cq_off.head);
+    r->cq_ktail = (uint32_t *)(cq + p.cq_off.tail);
+    r->cq_mask = *(uint32_t *)(cq + p.cq_off.ring_mask);
     r->cqes = (struct ll_cqe *)(cq + p.cq_off.cqes);
 
     r->buf_count = buf_count;
@@ -186,6 +205,8 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
         }
     }
     for (unsigned i = 0; i < buf_count; i++) ll_buf_return(r, i);
+    __atomic_store_n(&r->br[0].resv, (uint16_t)r->br_tail, __ATOMIC_RELEASE);
+    r->br_published = r->br_tail;
     ll_init_step = "";
     return 0;
 fail: {
@@ -201,7 +222,7 @@ static inline int ll_submit(ll_ring *r) {
     unsigned n = ll_sq_pending(r);
     if (!n) return 0;
     if (r->test_fail_submits) { r->test_fail_submits--; return -EBUSY; }
-    atomic_store_explicit((_Atomic unsigned *)r->sq_ktail, r->sq_tail, memory_order_release);
+    __atomic_store_n(r->sq_ktail, r->sq_tail, __ATOMIC_RELEASE);
     int rc = ll__enter(r, n, 0, LL_ENTER_GETEVENTS, NULL, 0);
     return rc < 0 ? -errno : rc;
 }
@@ -210,10 +231,16 @@ static inline int ll_submit(ll_ring *r) {
 static void ll_unspill(ll_ring *r) {
     unsigned moved = 0;
     while (moved < r->spill_n && ll_sq_pending(r) < r->sq_entries)
-        r->sqes[r->sq_tail++ & r->sq_mask] = r->spill[moved++];
+        r->sqes[r->sq_tail++ & r->sq_mask] = r->spill[r->spill_head + moved++];
     if (moved) {
+        r->spill_head += moved;
         r->spill_n -= moved;
-        memmove(r->spill, r->spill + moved, (size_t)r->spill_n * sizeof *r->spill);
+        if (r->spill_n == 0) {
+            r->spill_head = 0;
+        } else if (r->spill_head >= r->spill_cap / 2) {
+            memmove(r->spill, r->spill + r->spill_head, (size_t)r->spill_n * sizeof *r->spill);
+            r->spill_head = 0;
+        }
     }
 }
 
@@ -225,6 +252,10 @@ static void ll_unspill(ll_ring *r) {
 __attribute__((noinline, cold))
 static struct ll_sqe *ll_get_sqe_slow(ll_ring *r) {
     struct ll_sqe *s;
+    if (__builtin_expect(r->broken, 0)) {
+        memset(&r->sink, 0, sizeof r->sink);
+        return &r->sink;
+    }
     if (r->spill_n == 0) {
         ll_submit(r);
         if (ll_sq_pending(r) < r->sq_entries) {
@@ -233,20 +264,32 @@ static struct ll_sqe *ll_get_sqe_slow(ll_ring *r) {
             return s;
         }
     }
-    if (r->spill_n == r->spill_cap) {
-        unsigned cap = r->spill_cap ? r->spill_cap * 2 : 64;
-        void *p = realloc(r->spill, (size_t)cap * sizeof *r->spill);
-        if (!p) {
-            /* Nowhere to keep it. Fail loudly at the next submit instead of
-             * running on with a request missing. */
-            r->broken = 1;
-            memset(&r->sink, 0, sizeof r->sink);
-            return &r->sink;
+    if (r->spill_head + r->spill_n == r->spill_cap) {
+        if (r->spill_head > 0) {
+            memmove(r->spill, r->spill + r->spill_head, (size_t)r->spill_n * sizeof *r->spill);
+            r->spill_head = 0;
         }
-        r->spill = p;
-        r->spill_cap = cap;
+        if (r->spill_n == r->spill_cap) {
+            if (r->spill_cap > UINT_MAX / 2) {
+                r->broken = 1;
+                memset(&r->sink, 0, sizeof r->sink);
+                return &r->sink;
+            }
+            unsigned cap = r->spill_cap ? r->spill_cap * 2 : 64;
+            size_t bytes = (size_t)cap * sizeof *r->spill;
+            void *p = (bytes / sizeof *r->spill == cap) ? realloc(r->spill, bytes) : NULL;
+            if (!p) {
+                /* Nowhere to keep it. Fail loudly at the next submit instead of
+                 * running on with a request missing. */
+                r->broken = 1;
+                memset(&r->sink, 0, sizeof r->sink);
+                return &r->sink;
+            }
+            r->spill = p;
+            r->spill_cap = cap;
+        }
     }
-    s = &r->spill[r->spill_n++];
+    s = &r->spill[r->spill_head + r->spill_n++];
     r->spilled++;
     memset(s, 0, sizeof *s);
     return s;
@@ -287,7 +330,7 @@ static unsigned ll_submit_all(ll_ring *r) {
  * something to do and does it in the next enter; LL_SETUP_TASKRUN_FLAG makes
  * it say so in the shared flags. */
 static inline int ll_kernel_has_work(ll_ring *r) {
-    return (atomic_load_explicit((_Atomic unsigned *)r->sq_kflags, memory_order_acquire)
+    return (__atomic_load_n(r->sq_kflags, __ATOMIC_ACQUIRE)
             & (LL_SQ_TASKRUN | LL_SQ_CQ_OVERFLOW)) != 0;
 }
 
@@ -300,14 +343,18 @@ static inline int ll_submit_and_wait(ll_ring *r, unsigned wait, int64_t timeout_
         /* Feed the side list in and do not sleep: what is still spilled may
          * be the very request whose completion the caller would wait for. */
         int rc = ll_submit(r);
-        if (rc < 0 && rc != -EBUSY && rc != -EAGAIN && rc != -EINTR) return rc;
+        if (rc < 0) {
+            if (rc == -EINTR) return 1;
+            if (rc == -EBUSY || rc == -EAGAIN) return 0;
+            return rc;
+        }
         ll_unspill(r);
         wait = 0;
     }
     unsigned n = ll_sq_pending(r);
     /* Callbacks are ready to run and no socket has news: no system call. */
     if (n == 0 && wait == 0 && !ll_kernel_has_work(r)) return 0;
-    atomic_store_explicit((_Atomic unsigned *)r->sq_ktail, r->sq_tail, memory_order_release);
+    __atomic_store_n(r->sq_ktail, r->sq_tail, __ATOMIC_RELEASE);
     int rc;
     unsigned flags = LL_ENTER_GETEVENTS | (wait ? r->enter_wait_flags : 0);
     if (wait && timeout_ns >= 0) {
@@ -333,12 +380,14 @@ static inline const char *ll_last_init_step(void) { return ll_init_step; }
 static inline struct ll_cqe *ll_cqe_at(ll_ring *r, unsigned head) {
     return &r->cqes[head & r->cq_mask];
 }
-static inline unsigned ll_cq_head(ll_ring *r) { return *r->cq_khead; }
+static inline unsigned ll_cq_head(ll_ring *r) {
+    return __atomic_load_n(r->cq_khead, __ATOMIC_RELAXED);
+}
 static inline unsigned ll_cq_tail(ll_ring *r) {
-    return atomic_load_explicit((_Atomic unsigned *)r->cq_ktail, memory_order_acquire);
+    return __atomic_load_n(r->cq_ktail, __ATOMIC_ACQUIRE);
 }
 static inline void ll_cq_advance(ll_ring *r, unsigned head) {
-    atomic_store_explicit((_Atomic unsigned *)r->cq_khead, head, memory_order_release);
+    __atomic_store_n(r->cq_khead, head, __ATOMIC_RELEASE);
 }
 
 /* SQE builders. user_data is set by the caller. */
@@ -415,7 +464,7 @@ static inline int ll_epoll_wait(int epfd, struct epoll_event *evs, int max, int6
         if (n >= 0 || errno == EINTR) return n;
         *pwait2 = 0;
     }
-    int64_t ms = (ns + 999999) / 1000000;
+    int64_t ms = ns / 1000000 + (ns % 1000000 != 0);
     return epoll_wait(epfd, evs, max, ms > 0x7fffffff ? 0x7fffffff : (int)ms);
 }
 

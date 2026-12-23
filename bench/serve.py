@@ -1,6 +1,6 @@
 """Run Stario's benchmark app on a chosen event loop.
 
-    python bench/serve.py --loop asyncio|uvloop|ringloop [--port 8000] [--host 0.0.0.0]
+    python bench/serve.py --loop asyncio|uvloop|zuvloop|rloop|ringloop [--port 8000] [--host 0.0.0.0]
 """
 import argparse
 import asyncio
@@ -60,11 +60,17 @@ elif args.loop == "uvloop":
     import uvloop
 
     uvloop.run(serve(bootstrap))
+elif args.loop == "zuvloop":
+    import zuvloop
+
+    zuvloop.run(serve(bootstrap))
 elif args.loop == "rloop":
     import rloop
 
     asyncio.run(serve(bootstrap), loop_factory=rloop.new_event_loop)
-else:
+elif args.loop == "ringloop":
     import ringloop
 
     ringloop.run(serve(bootstrap))
+else:
+    raise SystemExit(f"unknown loop: {args.loop!r}")

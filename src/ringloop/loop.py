@@ -28,6 +28,7 @@ import warnings
 import weakref
 from asyncio.staggered import staggered_race
 from asyncio.trsock import TransportSocket
+from typing import Any
 
 from ._core import LoopCore, numeric_addrinfo
 from .extras import ExtrasMixin
@@ -39,7 +40,7 @@ _DEBUG_STACK_DEPTH = 10
 # What connect() on a non-blocking socket answers while it is under way (the
 # errnos of BlockingIOError and InterruptedError).
 _CONNECTING = frozenset((errno.EINPROGRESS, errno.EAGAIN, errno.EALREADY, errno.EINTR))
-_orphaned_wakeup_sockets = []  # see Loop._close_signal_socket
+_orphaned_wakeup_sockets: list[socket.socket] = []  # see Loop._close_signal_socket
 
 # Every loop of the process, for the fork hook below. Plain weakrefs (no
 # weakref callbacks) avoid GC mutating the container during fork().
@@ -97,11 +98,12 @@ def _after_fork_in_child() -> None:
         loop._after_fork(lock_held=True)
 
 
-os.register_at_fork(
-    before=_before_fork,
-    after_in_parent=_after_fork_in_parent,
-    after_in_child=_after_fork_in_child,
-)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_in_parent,
+        after_in_child=_after_fork_in_child,
+    )
 
 
 def _stop_when_done(fut):
@@ -133,8 +135,8 @@ def _interleave_addrinfos(infos, first_family_count=1):
     return ordered
 
 
-def _check_ssl_args(ssl, handshake_timeout, shutdown_timeout):
-    if ssl is not None and not isinstance(ssl, ssl_module.SSLContext):
+def _check_ssl_args(ssl, handshake_timeout, shutdown_timeout, *, allow_false=False):
+    if ssl is not None and not (allow_false and ssl is False) and not isinstance(ssl, ssl_module.SSLContext):
         raise TypeError("ssl argument must be an SSLContext or None")
     if handshake_timeout is not None and not ssl:
         raise ValueError("ssl_handshake_timeout is only meaningful with ssl")
@@ -312,7 +314,7 @@ class Server(asyncio.AbstractServer):
         await waiter
 
 
-class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
+class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[misc]
     def __init__(self, *, backend: str | None = None) -> None:
         self._init_core(backend)
         # As asyncio: `python -X dev` and PYTHONASYNCIODEBUG switch debug mode on.
@@ -324,9 +326,9 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         self._executor_shutdown_called = False
         self._coroutine_origin_tracking_enabled = False
         self._coroutine_origin_tracking_saved_depth = 0
-        self._asyncgens = weakref.WeakSet()
+        self._asyncgens: weakref.WeakSet[Any] = weakref.WeakSet()
         self._asyncgens_shutdown_called = False
-        self._signal_handlers = {}
+        self._signal_handlers: dict[int, Any] = {}
         self._signal_rsock = None
         self._signal_wsock = None
         self._signal_wakeup_set = False
@@ -412,6 +414,10 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             raise RuntimeError("Cannot run the event loop while another loop is running")
         new_task = not asyncio.isfuture(future)
         future = asyncio.ensure_future(future, loop=self)
+        if new_task:
+            # An internal task whose caller has no reference to it should not
+            # log "Task was destroyed but it is pending!" if the run is stopped.
+            future._log_destroy_pending = False
         running = True
 
         def stop_when_done(fut):
@@ -798,6 +804,9 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
         return await self._sock_io(sock, False, lambda: sock.recvfrom_into(buf, nbytes))
 
     async def sock_sendall(self, sock, data):
+        _check_not_ssl_socket(sock)
+        if self._debug and sock.gettimeout() != 0:
+            raise ValueError("the socket must be non-blocking")
         view = memoryview(data).cast("B")
         while len(view):
             sent = await self._sock_io(sock, True, lambda: sock.send(view))
@@ -888,7 +897,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             else:
                 transport = self._core.make_transport(sock, protocol, waiter, None, None, passed)
         except BaseException:
-            sock.close()  # no transport owns it
+            if not (passed and self._core._fd_owned(sock)):
+                sock.close()  # no transport or server owns it
             raise
         try:
             await waiter
@@ -950,8 +960,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             if not host:
                 raise ValueError("You must set server_hostname when using ssl without a host")
             server_hostname = host
-        if ssl is not None and ssl is not True and not isinstance(ssl, ssl_module.SSLContext):
-            raise TypeError("ssl argument must be an SSLContext, True or None")
+        if ssl is not None and not isinstance(ssl, (bool, ssl_module.SSLContext)):
+            raise TypeError("ssl argument must be an SSLContext, bool or None")
         if ssl_handshake_timeout is not None and not ssl:
             raise ValueError("ssl_handshake_timeout is only meaningful with ssl")
         if ssl_shutdown_timeout is not None and not ssl:
@@ -964,7 +974,13 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             infos = await self._resolve(host, port, family=family, proto=proto, flags=flags)
             local_infos = None
             if local_addr is not None:
-                local_infos = await self._resolve(*local_addr, family=family, proto=proto, flags=flags)
+                local_infos = await self._resolve(*local_addr[:2], family=family, proto=proto, flags=flags)
+                if len(local_addr) > 2:
+                    extra_addr = tuple(local_addr[2:])
+                    local_infos = [
+                        (fam, stype, pr, cname, sa[:2] + extra_addr if fam == socket.AF_INET6 else sa)
+                        for fam, stype, pr, cname, sa in local_infos
+                    ]
             if happy_eyeballs_delay is not None and interleave is None:
                 interleave = 1  # RFC 8305: alternate the address families
             if interleave:
@@ -994,9 +1010,9 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
                             errors.append(exc)
                             raise
 
-                    sock, _, _ = await staggered_race(
+                    sock = (await staggered_race(
                         [functools.partial(attempt, info) for info in infos],
-                        happy_eyeballs_delay, loop=self)
+                        happy_eyeballs_delay, loop=self))[0]
                 if sock is None:
                     if not errors:
                         # Every attempt of the race failed with something else
@@ -1106,7 +1122,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             ssl_handshake_timeout=None, ssl_shutdown_timeout=None):
         if sock.type != socket.SOCK_STREAM:
             raise ValueError(f"A Stream Socket was expected, got {sock!r}")
-        _check_ssl_args(ssl, ssl_handshake_timeout, ssl_shutdown_timeout)
+        _check_ssl_args(ssl, ssl_handshake_timeout, ssl_shutdown_timeout, allow_false=True)
         return await self._transport_for(
             sock, protocol_factory, ssl, None,
             ssl_handshake_timeout, ssl_shutdown_timeout, server_side=True)
@@ -1234,7 +1250,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             raise
         server = Server(self, [sock], protocol_factory, ssl, backlog,
                         ssl_handshake_timeout, ssl_shutdown_timeout)
-        if cleanup_socket:
+        if path is not None and cleanup_socket:
             server._remember_unix_path(sock)
         if start_serving:
             try:
@@ -1243,6 +1259,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):
             except BaseException:
                 server.close()
                 raise
+        if path is None and cleanup_socket:
+            server._remember_unix_path(sock)
         return server
 
 

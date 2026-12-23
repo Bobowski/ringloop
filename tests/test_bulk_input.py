@@ -165,10 +165,11 @@ def test_large_then_small_then_large(backend, kind):
         sent, digest = 0, hashlib.sha256()
         for size in [MIB, *[10] * 40, MIB, *[10] * 3, 300_000, *[10] * 40]:
             piece = random.randbytes(size)
-            in_thread(peer.sendall, piece)
+            th = in_thread(peer.sendall, piece)
             sent += size
             digest.update(piece)
             await log.until(sent)
+            th.join(10)
         assert log.received == sent and log.digest.digest() == digest.digest()
         peer.close()
         await asyncio.wait_for(log.lost.wait(), 10)
@@ -177,6 +178,7 @@ def test_large_then_small_then_large(backend, kind):
     run(main(), backend)
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_a_stream_leaves_the_receive_buffers_alone():
     # io_uring only: 64 MiB are 4096 receive buffers, one completion each.
     async def main():
@@ -203,8 +205,9 @@ async def _paused_in_a_stream(backend, kind, keep_open=False):
     ours, peer = tcp_pair()
     peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * MIB)
     await loop.create_connection(lambda: KINDS[kind](log), sock=ours)
-    in_thread(peer.sendall, bytes(2 * MIB))
+    th = in_thread(peer.sendall, bytes(2 * MIB))
     await log.until(2 * MIB)
+    th.join(10)
     log.transport.pause_reading()
     return log, peer
 
