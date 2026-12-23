@@ -35,9 +35,9 @@ jobs:
           python -m pip install -e . uvloop zuvloop rloop stario orjson msgspec uvicorn httptools
           python -m ringloop
           python -c "
-          import ringloop, uvloop, zuvloop, rloop, stario
-          for m in (ringloop, uvloop, zuvloop, rloop, stario):
-              print(m.__name__, getattr(m, '__version__', '?'))
+          import importlib.metadata
+          for name in ('ringloop', 'uvloop', 'zuvloop', 'rloop', 'stario'):
+              print(name, importlib.metadata.version(name))
           "
       - name: Clone Stario benchmark app
         run: |

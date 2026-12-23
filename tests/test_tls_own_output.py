@@ -185,6 +185,7 @@ def test_answers_of_tls_in_tls_are_bounded(backend, tls):  # noqa: F811
     async def main():
         loop = asyncio.get_running_loop()
         ours, theirs = socket.socketpair()
+        ours.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
         theirs.settimeout(1)
         kept = 0
 
@@ -196,18 +197,29 @@ def test_answers_of_tls_in_tls_are_bounded(backend, tls):  # noqa: F811
                     peer.sendall(b"?" * 16384)
             except TimeoutError:
                 pass  # the server has stopped reading
+            return peer  # keep open until after kept is checked (avoid premature EPIPE)
 
         asking = loop.run_in_executor(None, ask)
-        transport, protocol = await loop.connect_accepted_socket(Recorder, ours, ssl=server_context)
-        transport = await loop.start_tls(transport, protocol, Context(ssl.PROTOCOL_TLS_SERVER), server_side=True)
-        transport.write(b"go")
-        while not asking.done():
-            await asyncio.sleep(0.01)
+        peer = None
+        transport = None
+        try:
+            transport, protocol = await loop.connect_accepted_socket(Recorder, ours, ssl=server_context)
+            transport = await loop.start_tls(transport, protocol, Context(ssl.PROTOCOL_TLS_SERVER), server_side=True)
+            transport.write(b"go")
+            while not asking.done():
+                await asyncio.sleep(0.01)
+                kept = max(kept, transport.get_write_buffer_size())
+            peer = await asking
+            await settle()
             kept = max(kept, transport.get_write_buffer_size())
-        await asking
-        assert 65536 < kept < KEPT
-        transport.abort()
-        theirs.close()
+            assert 65536 < kept < KEPT
+        finally:
+            if transport is not None:
+                transport.abort()
+            if peer is not None:
+                peer.close()
+            else:
+                theirs.close()
 
     run(main(), backend)
 
