@@ -27,20 +27,23 @@ def main():
     forced = os.environ.get("RINGLOOP_BACKEND")
     if forced:
         print(f"RINGLOOP_BACKEND={forced}")
-    failure = uring_probe()
-    if failure is None:
-        print("io_uring: available")
+    if forced == "epoll":
+        print("io_uring: skipped (RINGLOOP_BACKEND=epoll)")
     else:
-        code, step = failure
-        hint = {
-            errno.ENOSYS: "the kernel has no io_uring",
-            errno.EPERM: "not permitted (a seccomp or container policy, or kernel.io_uring_disabled)",
-            errno.EACCES: "not permitted (a security policy)",
-            errno.EINVAL: "the kernel is older than 6.1, or refuses this setup",
-            errno.ENOMEM: "no memory for a ring: RLIMIT_MEMLOCK is too low (see `ulimit -l`)",
-        }.get(code, "")
-        print(f"io_uring: not available: {step} failed with {errno.errorcode.get(code, code)}"
-              f" ({os.strerror(code)}){': ' + hint if hint else ''}")
+        failure = uring_probe()
+        if failure is None:
+            print("io_uring: available")
+        else:
+            code, step = failure
+            hint = {
+                errno.ENOSYS: "the kernel has no io_uring",
+                errno.EPERM: "not permitted (a seccomp or container policy, or kernel.io_uring_disabled)",
+                errno.EACCES: "not permitted (a security policy)",
+                errno.EINVAL: "the kernel is older than 6.1, or refuses this setup",
+                errno.ENOMEM: "no memory for a ring: RLIMIT_MEMLOCK is too low (see `ulimit -l`)",
+            }.get(code, "")
+            print(f"io_uring: not available: {step} failed with {errno.errorcode.get(code, code)}"
+                  f" ({os.strerror(code)}){': ' + hint if hint else ''}")
     try:
         with open("/proc/sys/kernel/io_uring_disabled") as f:
             print(f"kernel.io_uring_disabled = {f.read().strip()}")
@@ -57,6 +60,9 @@ def main():
     iowait = os.environ.get("RINGLOOP_IOWAIT")
     if iowait:
         print(f"RINGLOOP_IOWAIT={iowait}")
+    pwait2 = os.environ.get("RINGLOOP_EPOLL_PWAIT2")
+    if pwait2:
+        print(f"RINGLOOP_EPOLL_PWAIT2={pwait2}")
     loop = ringloop.new_event_loop()
     try:
         print(f"a new loop uses: {loop.backend}")

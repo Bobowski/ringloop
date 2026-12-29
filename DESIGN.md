@@ -64,7 +64,7 @@ asyncio classes directly.
   address space, resident only as far as it is used; the count is a memory
   choice, not a kernel limit); a stream of data is read differently (see
   "Bulk input leaves the multishot recv"). Sends are
-  `SEND` with `MSG_WAITALL` from a buffer the transport owns until the
+  `SEND` from a buffer the transport owns until the
   completion arrives. Accept is one request per connection (see "Accept is
   inline").
 - **epoll** (`RINGLOOP_BACKEND=epoll`, or automatically when

@@ -673,3 +673,63 @@ print("ok")
                          env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert out.returncode == 0, out.stdout + out.stderr
     assert out.stdout.strip() == "ok"
+
+
+def test_set_debug_from_another_thread_while_running(backend):
+    loop, thread = start_loop_thread(backend)
+    try:
+        errors = []
+        done = threading.Event()
+
+        def toggler():
+            try:
+                for i in range(500):
+                    loop.set_debug(bool(i & 1))
+                    _ = loop.get_debug()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                done.set()
+
+        t = threading.Thread(target=toggler)
+        t.start()
+        for _ in range(50):
+            ev = threading.Event()
+            loop.call_soon_threadsafe(ev.set)
+            assert ev.wait(5)
+        t.join(5)
+        assert done.is_set()
+        assert errors == []
+        loop.set_debug(False)
+    finally:
+        stop_loop_thread(loop, thread)
+
+
+def test_process_send_signal_from_another_thread_refused(backend):
+    import signal
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        transport, _ = await loop.subprocess_exec(
+            asyncio.SubprocessProtocol, sys.executable, "-c", "import time; time.sleep(60)"
+        )
+        errors = []
+
+        def worker():
+            for fn in (lambda: transport.send_signal(signal.SIGTERM), transport.terminate, transport.kill):
+                try:
+                    fn()
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        while t.is_alive():
+            await asyncio.sleep(0.005)
+        assert len(errors) == 3
+        assert all("Non-thread-safe operation" in e for e in errors)
+        transport.kill()
+        await asyncio.wait_for(transport._wait(), 5)
+        transport.close()
+
+    run(main(), backend)

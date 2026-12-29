@@ -239,3 +239,36 @@ def test_a_connection_that_is_held_ends(backend, end):
         peer.close()
 
     run(main(), backend)
+
+
+@pytest.mark.parametrize("already_held", [False, True])
+def test_answers_during_tls_shutdown_are_bounded(backend, already_held):
+    async def main():
+        server, peer = await connected(ssl_shutdown_timeout=0.5)
+        if already_held:
+            await ask(peer, server)
+            server.transport.close()
+            _, kept = await ask(peer, server)
+        else:
+            server.transport.close()
+            _, kept = await ask(peer, server)
+        assert kept < KEPT
+        lost = await asyncio.wait_for(server.lost, 5)
+        assert isinstance(lost, TimeoutError)
+        peer.close()
+
+    run(main(), backend)
+
+
+def test_answers_during_tls_shutdown_drain_and_finish(backend):
+    async def main():
+        server, peer = await connected(ssl_shutdown_timeout=5.0)
+        sent, kept = await ask(peer, server)
+        assert kept < KEPT
+        server.transport.close()
+        await read_answers(peer, ASKED, b"?" * (ASKED - sent))
+        lost = await asyncio.wait_for(server.lost, 5)
+        assert lost is None
+        peer.close()
+
+    run(main(), backend)

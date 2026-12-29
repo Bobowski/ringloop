@@ -44,6 +44,7 @@ typedef struct {
     void *ring_ptr; size_t ring_sz;
     void *cq_ptr; size_t cq_sz;
     size_t sqes_sz;
+    unsigned dontfork;         /* bitmask of mappings marked MADV_DONTFORK */
     /* provided buffers */
     struct ll_buf *br             /* entry 0 also holds the tail */;
     char *buf_mem;
@@ -88,6 +89,16 @@ static inline char *ll_buf_ptr(ll_ring *r, unsigned bid) {
     return r->buf_mem + (size_t)bid * r->buf_size;
 }
 
+#ifdef MADV_DONTFORK
+static inline void ll__dontfork(ll_ring *r, void *ptr, size_t sz, unsigned bit) {
+    if (madvise(ptr, sz, MADV_DONTFORK) == 0) r->dontfork |= bit;
+}
+#else
+static inline void ll__dontfork(ll_ring *r, void *ptr, size_t sz, unsigned bit) {
+    (void)r; (void)ptr; (void)sz; (void)bit;
+}
+#endif
+
 /* The ring is released when its last reference goes: the fd and the three
  * ring mappings each hold one, and the kernel cancels outstanding requests
  * from there, asynchronously. Nothing here can make that synchronous; the
@@ -100,6 +111,26 @@ static void ll_ring_close(ll_ring *r) {
     if (r->ring_ptr && r->ring_ptr != MAP_FAILED) munmap(r->ring_ptr, r->ring_sz);
     if (r->br && (void *)r->br != MAP_FAILED) munmap(r->br, r->buf_count * sizeof(struct ll_buf));
     if (r->buf_mem && r->buf_mem != MAP_FAILED) munmap(r->buf_mem, (size_t)r->buf_count * r->buf_size);
+    memset(r, 0, sizeof *r);
+    r->fd = -1;
+}
+
+/* Forked child only: drop the child's ring fd and spill buffer, and only
+ * unmap regions that were NOT marked MADV_DONTFORK (those VMAs do not exist
+ * in the child, and their addresses may already be reused by the allocator). */
+static void ll_ring_abandon(ll_ring *r) {
+    if (r->fd >= 0) close(r->fd);
+    free(r->spill);
+    if (!(r->dontfork & (1u << 2)) && r->sqes && (void *)r->sqes != MAP_FAILED)
+        munmap(r->sqes, r->sqes_sz);
+    if (!(r->dontfork & (1u << 1)) && r->cq_ptr && r->cq_ptr != r->ring_ptr && r->cq_ptr != MAP_FAILED)
+        munmap(r->cq_ptr, r->cq_sz);
+    if (!(r->dontfork & (1u << 0)) && r->ring_ptr && r->ring_ptr != MAP_FAILED)
+        munmap(r->ring_ptr, r->ring_sz);
+    if (!(r->dontfork & (1u << 3)) && r->br && (void *)r->br != MAP_FAILED)
+        munmap(r->br, (size_t)r->buf_count * sizeof(struct ll_buf));
+    if (!(r->dontfork & (1u << 4)) && r->buf_mem && r->buf_mem != MAP_FAILED)
+        munmap(r->buf_mem, (size_t)r->buf_count * r->buf_size);
     memset(r, 0, sizeof *r);
     r->fd = -1;
 }
@@ -150,15 +181,18 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
     }
     r->ring_ptr = mmap(0, r->ring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, LL_OFF_SQ_RING);
     if (r->ring_ptr == MAP_FAILED) goto fail;
+    ll__dontfork(r, r->ring_ptr, r->ring_sz, 1u << 0);
     if (p.features & LL_FEAT_SINGLE_MMAP) {
         r->cq_ptr = r->ring_ptr;
     } else {
         r->cq_ptr = mmap(0, r->cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, LL_OFF_CQ_RING);
         if (r->cq_ptr == MAP_FAILED) goto fail;
+        ll__dontfork(r, r->cq_ptr, r->cq_sz, 1u << 1);
     }
     r->sqes_sz = p.sq_entries * sizeof(struct ll_sqe);
     r->sqes = mmap(0, r->sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, LL_OFF_SQES);
     if ((void *)r->sqes == MAP_FAILED) goto fail;
+    ll__dontfork(r, r->sqes, r->sqes_sz, 1u << 2);
 
     char *sq = r->ring_ptr, *cq = r->cq_ptr;
     r->sq_khead = (uint32_t *)(sq + p.sq_off.head);
@@ -182,8 +216,10 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
     ll_init_step = "mmap of the receive buffers";
     r->br = mmap(0, buf_count * sizeof(struct ll_buf), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if ((void *)r->br == MAP_FAILED) goto fail;
+    ll__dontfork(r, r->br, (size_t)buf_count * sizeof(struct ll_buf), 1u << 3);
     r->buf_mem = mmap(0, (size_t)buf_count * buf_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
     if (r->buf_mem == MAP_FAILED) goto fail;
+    ll__dontfork(r, r->buf_mem, (size_t)buf_count * buf_size, 1u << 4);
     struct ll_buf_reg reg;
     memset(&reg, 0, sizeof reg);
     reg.ring_addr = (uint64_t)(uintptr_t)r->br;
@@ -237,6 +273,11 @@ static void ll_unspill(ll_ring *r) {
         r->spill_n -= moved;
         if (r->spill_n == 0) {
             r->spill_head = 0;
+            if (r->spill_cap > 4096) {
+                free(r->spill);
+                r->spill = NULL;
+                r->spill_cap = 0;
+            }
         } else if (r->spill_head >= r->spill_cap / 2) {
             memmove(r->spill, r->spill + r->spill_head, (size_t)r->spill_n * sizeof *r->spill);
             r->spill_head = 0;
@@ -402,7 +443,7 @@ static inline struct ll_sqe *ll_prep_send(ll_ring *r, int fd, const char *p, siz
     /* len is 32 bits: a huge buffer goes out in pieces (the completion handler sends the rest). */
     s->opcode = LL_OP_SEND; s->fd = fd; s->addr = (uint64_t)(uintptr_t)p;
     s->len = n > 0x40000000u ? 0x40000000u : (unsigned)n;
-    s->op_flags = MSG_NOSIGNAL | MSG_WAITALL; s->user_data = ud;
+    s->op_flags = MSG_NOSIGNAL; s->user_data = ud;
     return s;
 }
 /* One connection per request, not multishot. A multishot accept keeps its

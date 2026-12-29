@@ -255,10 +255,11 @@ def test_process_transport_close_after_loop_closed_kills_child(backend):
     )
     pid = transport.get_pid()
     loop.close()
-    # Must not raise RuntimeError("Event loop is closed"); must kill the child.
+    # Must not raise RuntimeError("Event loop is closed"); must kill, reap, and close pidfd.
     transport.close()
-    transport._proc.wait(timeout=5)
+    assert transport.get_returncode() is not None
     assert transport._proc.returncode is not None
+    assert transport._pidfd == -1
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
 

@@ -581,12 +581,14 @@ class ProcessTransport(asyncio.SubprocessTransport):
         proto = self._pipes.get(fd)
         return proto.pipe if proto is not None else None
 
+    @loop_owned
     def send_signal(self, signal):
-        if self._proc is None:
+        proc = self._proc
+        if proc is None:
             raise ProcessLookupError()
         # As asyncio: nothing happens if the child has exited and only
         # connection_lost() is still to come (a grandchild holds a pipe).
-        if self._returncode is None and self._proc.returncode is None:
+        if self._returncode is None and proc.returncode is None:
             # Not Popen.send_signal(), which may take the exit status first.
             try:
                 os.kill(self._pid, signal)
@@ -629,11 +631,32 @@ class ProcessTransport(asyncio.SubprocessTransport):
                         pass
                     proto.pipe._pipe = None
                     proto.pipe._fileno = -1
-        if self._proc is not None and self._returncode is None and self._proc.poll() is None:
+        proc = self._proc
+        kill_denied = False
+        if proc is not None and self._returncode is None and proc.poll() is None:
             try:
-                self._proc.kill()
-            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            except ProcessLookupError:
                 pass
+            except PermissionError:
+                kill_denied = True
+        if loop_closed:
+            if proc is not None and self._returncode is None:
+                if kill_denied:
+                    rc = proc.poll()
+                else:
+                    try:
+                        rc = proc.wait()
+                    except ChildProcessError:
+                        rc = proc.returncode if proc.returncode is not None else 255
+                if rc is not None:
+                    self._returncode = rc
+            if self._pidfd >= 0:
+                try:
+                    os.close(self._pidfd)
+                except OSError:
+                    pass
+                self._pidfd = -1
 
     def __del__(self, _warn=warnings.warn, _close=os.close):
         if self._pidfd >= 0:

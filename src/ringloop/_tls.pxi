@@ -594,7 +594,7 @@ cdef class SSLTransport:
             return
         self._sync_outgoing()
         if self._outgoing.pending:
-            if self._state == _TLS_OPEN:
+            if self._state == _TLS_OPEN or self._state == _TLS_SHUTDOWN:
                 self._flush_own()
             else:
                 self._flush()
@@ -646,7 +646,7 @@ cdef class SSLTransport:
         if self._raw is None:
             return
         if self._state != _TLS_OPEN:
-            self._raw.resume_reading()
+            self._resume_raw()
         elif self._incoming.pending <= HIGH_WATER:
             self._resume_raw()
             self._loop.call_soon(self._read_app)
@@ -689,7 +689,7 @@ cdef class SSLTransport:
         wait for each other."""
         cdef Py_ssize_t n = self._outgoing.pending
         self._flush()
-        if self._state != _TLS_OPEN or not getattr(self._raw, "_protocol_paused", False):
+        if (self._state != _TLS_OPEN and self._state != _TLS_SHUTDOWN) or not getattr(self._raw, "_protocol_paused", False):
             return
         self._own_output += n
         if self._own_output > HIGH_WATER and not self._own_held:
@@ -703,16 +703,16 @@ cdef class SSLTransport:
             raise TypeError(
                 f"data: expecting a bytes-like instance, got {type(data).__name__}"
             )
-        if data and self._state == _TLS_OPEN and not ll_load_int_relaxed(&self._closing):
+        if data and self._state == _TLS_OPEN and not self._is_closing_c():
             self._write(data)
 
     def writelines(self, list_of_data):
         if self._core is not None and not owned(self._core):
             return self._core._claimed_call(SSLTransport.writelines, (self, list_of_data))
-        if self._state != _TLS_OPEN or ll_load_int_relaxed(&self._closing):
+        if self._state != _TLS_OPEN or self._is_closing_c():
             return
         data = b"".join(list_of_data)
-        if data and self._state == _TLS_OPEN and not ll_load_int_relaxed(&self._closing):
+        if data and self._state == _TLS_OPEN and not self._is_closing_c():
             self._write(data)
 
     cdef void _queue_backlog(self, bytes chunk) except *:
@@ -872,8 +872,20 @@ cdef class SSLTransport:
 
     # -- closing -------------------------------------------------------------
 
+    cdef inline bint _is_closing_c(self) except -1:
+        cdef object raw
+        if ll_load_int_relaxed(&self._closing):
+            return True
+        with cython.critical_section(self):
+            raw = self._raw
+        if raw is None:
+            return False
+        if type(raw) is Transport:
+            return bool(ll_load_int_relaxed(&(<Transport>raw).closing))
+        return bool(raw.is_closing())
+
     def is_closing(self):
-        return bool(ll_load_int_relaxed(&self._closing))
+        return bool(self._is_closing_c())
 
     cdef void _close_owned(self) except *:
         cdef object raw
@@ -894,8 +906,9 @@ cdef class SSLTransport:
         self._timer = self._loop.call_later(
             self._shutdown_timeout, self._shutdown_timed_out
         )
-        self._own_held = False
-        raw.resume_reading()  # whatever held it: the peer's close_notify is still to be read
+        ll_store_int_relaxed(&self._app_paused, 0)
+        if not self._own_held:
+            raw.resume_reading()  # read the peer's close_notify unless held for own-output backpressure
         self._do_shutdown()
 
     def close(self):
@@ -918,6 +931,9 @@ cdef class SSLTransport:
             raise
         except BaseException:
             pass
+        self._sync_outgoing()
+        if self._outgoing.pending:
+            self._flush_own()
         if self._backlog is not None:
             self._retry_backlog()
             if self._state != _TLS_SHUTDOWN or self._backlog is not None:
@@ -926,7 +942,8 @@ cdef class SSLTransport:
             self._sslobj.unwrap()
         except _TLS_WANT:
             self._sync_outgoing()
-            self._flush()
+            if self._outgoing.pending:
+                self._flush_own()
             if self._eof_seen or self._raw is None:
                 self._finish_shutdown()
             return
@@ -935,7 +952,8 @@ cdef class SSLTransport:
         except BaseException:
             pass
         self._sync_outgoing()
-        self._flush()
+        if self._outgoing.pending:
+            self._flush_own()
         self._finish_shutdown()
 
     cdef void _finish_shutdown(self) except *:

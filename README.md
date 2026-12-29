@@ -24,7 +24,8 @@ pip install ringloop        # or: uv add ringloop
   ringloop` shows what a system gets, and why. A seccomp policy that kills
   the process instead of refusing the call (systemd's `SystemCallFilter=`
   without an error number) cannot be detected: set `RINGLOOP_BACKEND=epoll`
-  there.
+  there (and `RINGLOOP_EPOLL_PWAIT2=0` if that policy also kills
+  `epoll_pwait2`).
 - On macOS and Windows the package installs too, and `ringloop.run()` /
   `ringloop.new_event_loop()` hand out asyncio's own loop. One program then
   runs on a developer's laptop and on the Linux server. `ringloop.NATIVE`

@@ -239,12 +239,7 @@ def test_c7_remove_reader_on_closed_fd_does_not_raise_ebadf(backend):
     run(main(), backend)
 
 
-@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
-def test_c8_partial_send_calls_resume_writing_at_low_water():
-    # epoll only. An io_uring send carries MSG_WAITALL: the kernel reports it
-    # when all of it has left, so there the buffer goes from "all" to nothing.
-    backend = "epoll"
-
+def test_c8_partial_send_calls_resume_writing_at_low_water(backend):
     async def main():
         loop = asyncio.get_running_loop()
         cli, peer = _tcp_pair_small_buf(4096)
@@ -1015,3 +1010,202 @@ def test_feature_large_write_direct_sendmsg_preserves_order(backend):
         await server.wait_closed()
 
     run(main(), backend)
+
+
+# -- 2026-12 security audit hardening regressions -----------------------------
+
+
+def test_abort_mid_send_does_not_requeue_and_cleans_up(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        cli, peer = _tcp_pair_small_buf(4096)
+        transport, proto = await loop.create_connection(Recorder, sock=cli)
+        try:
+            payload = b"A" * (8 * 1024 * 1024)
+            transport.write(payload)
+            await asyncio.sleep(0.02)
+            assert transport.get_write_buffer_size() > 0
+            transport.abort()
+            await asyncio.wait_for(proto.lost, 5)
+            await asyncio.sleep(0.02)
+            assert loop._core.live_count() == 0
+        finally:
+            peer.close()
+
+    run(main(), backend)
+
+
+def test_pause_reading_cancels_recv_across_turns(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        cli, peer = _tcp_pair_small_buf(8192)
+        transport, proto = await loop.create_connection(Recorder, sock=cli)
+        try:
+            transport.pause_reading()
+            await asyncio.sleep(0.02)
+            chunk = b"P" * 65536
+            target = 5 * 1024 * 1024
+            sent = 0
+            blocked = False
+            while sent < target:
+                try:
+                    n = peer.send(chunk)
+                except BlockingIOError:
+                    blocked = True
+                    break
+                if n == 0:
+                    break
+                sent += n
+            # With OP_RECV cancelled across turns, TCP backpressure engages
+            # well before a full 256 x 16 KiB (4 MiB) buffer ring is drained.
+            assert blocked and sent < 4 * 1024 * 1024
+            transport.resume_reading()
+            while len(proto.data) < sent:
+                await asyncio.sleep(0.005)
+            assert bytes(proto.data) == b"P" * sent
+        finally:
+            transport.abort()
+            peer.close()
+            await asyncio.wait_for(proto.lost, 5)
+
+    run(main(), backend)
+
+
+def test_ssl_is_closing_reflects_raw_reset_and_sendfile_fails(backend, tls, tmp_path):
+    server_ctx, client_ctx = tls
+    path = tmp_path / "sf.bin"
+    path.write_bytes(b"Z" * 16384)
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        server, port = await serve(Recorder, ssl=server_ctx)
+        transport, proto = await loop.create_connection(
+            Recorder, HOST, port, ssl=client_ctx, server_hostname="localhost"
+        )
+        while not server._clients:
+            await asyncio.sleep(0.005)
+        (peer_transport,) = list(server._clients)
+        peer_sock = peer_transport.get_extra_info("socket")
+        transport.pause_reading()
+        peer_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        peer_transport.abort()
+        await asyncio.sleep(0.05)
+        # First write triggers synchronous EPIPE/ECONNRESET on the raw transport.
+        for _ in range(3):
+            transport.write(b"x")
+            if transport.is_closing():
+                break
+        assert transport.is_closing() is True
+        assert not proto.lost.done()
+        with open(path, "rb") as f:
+            with pytest.raises(ConnectionError):
+                await loop.sendfile(transport, f)
+        await asyncio.wait_for(proto.lost, 5)
+        server.close()
+        await server.wait_closed()
+
+    run(main(), backend)
+
+
+def test_datagram_io_rejects_none_core_and_clamps_long_unix_addr(backend):
+    import shutil
+    import tempfile
+    from ringloop._core import DatagramIO
+
+    with pytest.raises(TypeError):
+        DatagramIO(None, -1, socket.AF_UNIX, False)
+
+    d = tempfile.mkdtemp(prefix="rl_")
+    try:
+        recv_path = os.path.join(d, "r")
+        long_path = os.path.join(d, "u" * 40)
+        assert len(long_path.encode()) > 28
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as recv_sock, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as send_sock:
+            recv_sock.bind(recv_path)
+            recv_sock.setblocking(False)
+            send_sock.bind(long_path)
+            send_sock.sendto(b"hello", recv_path)
+
+            async def main():
+                loop = asyncio.get_running_loop()
+                io = DatagramIO(loop._core, recv_sock.fileno(), socket.AF_UNIX, False)
+                assert io.recvfrom() == (b"hello", "")
+
+            run(main(), backend)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_listener_close_and_thread_move_with_armed_accept(backend):
+    # Move loop with armed OP_ACCEPT to another thread and accept cleanly.
+    loop = ringloop.new_event_loop(backend=backend)
+    server = loop.run_until_complete(loop.create_server(Recorder, HOST, 0))
+    port = server.sockets[0].getsockname()[1]
+    loop.run_until_complete(asyncio.sleep(0))
+    errors = []
+
+    def worker():
+        try:
+            async def check():
+                c_t, c_p = await asyncio.get_running_loop().create_connection(Recorder, HOST, port)
+                c_t.write(b"hi")
+                await asyncio.sleep(0.02)
+                c_t.close()
+                await asyncio.wait_for(c_p.lost, 5)
+                server.close()
+                await server.wait_closed()
+
+            loop.run_until_complete(check())
+        except BaseException as exc:
+            errors.append(exc)
+
+    th = threading.Thread(target=worker)
+    th.start()
+    th.join(10)
+    assert not th.is_alive()
+    assert errors == []
+    assert loop._core.live_count() == 0
+    loop.close()
+
+    # Cross-thread close while an accept is still armed (server not closed first).
+    loop2 = ringloop.new_event_loop(backend=backend)
+    loop2.run_until_complete(loop2.create_server(Recorder, HOST, 0))
+    loop2.run_until_complete(asyncio.sleep(0))
+    close_errors = []
+
+    def closer():
+        try:
+            loop2.close()
+        except BaseException as exc:
+            close_errors.append(exc)
+
+    th2 = threading.Thread(target=closer)
+    th2.start()
+    th2.join(10)
+    assert not th2.is_alive()
+    assert close_errors == []
+    assert loop2._core.live_count() == 0
+
+
+def test_epoll_pwait2_env_opt_out_and_cli_skip_probe(backend):
+    import subprocess
+    import sys
+
+    if backend != "epoll":
+        pytest.skip("epoll opt-out check")
+    env = {**os.environ, "RINGLOOP_BACKEND": "epoll", "RINGLOOP_EPOLL_PWAIT2": "0"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "ringloop"],
+        capture_output=True, text=True, timeout=30, env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "io_uring: skipped (RINGLOOP_BACKEND=epoll)" in proc.stdout
+    assert "RINGLOOP_EPOLL_PWAIT2=0" in proc.stdout
+    check = subprocess.run(
+        [sys.executable, "-c",
+         "import asyncio, ringloop; "
+         "assert ringloop.run(asyncio.sleep(0.01, 'ok')) == 'ok'"],
+        capture_output=True, text=True, timeout=30, env=env,
+    )
+    assert check.returncode == 0, check.stderr

@@ -263,6 +263,7 @@ cdef extern from "ll_uring.h" nogil:
         int broken
     int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsigned buf_size)
     void ll_ring_close(ll_ring *r)
+    void ll_ring_abandon(ll_ring *r)
     const char *ll_last_init_step()
     int ll_submit(ll_ring *r)
     unsigned ll_submit_all(ll_ring *r)
@@ -358,6 +359,11 @@ cdef struct FdSlot:
     uint32_t gen
     uint8_t kind
     uint8_t _pad[3]
+
+
+cdef struct AcceptBuf:
+    sockaddr_storage peer
+    socklen_t peer_len
 
 
 cdef inline uint64_t epoll_tag(int fd, uint32_t gen, bint is_watch) noexcept:
@@ -548,6 +554,7 @@ cdef class Transport:
     cdef bint rpoll_armed       # uring: the poll for "readable" of a bulk stream is outstanding
     cdef bint hup_armed         # uring: the poll for "peer closed or reset" is outstanding
     cdef bint cancel_sent
+    cdef bint pause_queued      # uring: queued in Core.pending_pauses until next _poll()
     cdef bint send_inflight     # uring: send SQE outstanding
     cdef bint pollout           # epoll: waiting for EPOLLOUT
     cdef bint in_epoll          # epoll: fd is registered
@@ -862,6 +869,8 @@ cdef class Transport:
                         self._on_eof()
             elif res == -ENOBUFS:
                 core.enobufs_count += 1
+                self.bulk = True
+                self.read_streak = 0
             elif res < 0 and res != -ECANCELED and res != -EINTR and res != -EAGAIN:
                 if self.lost_scheduled:
                     pass
@@ -1070,11 +1079,14 @@ cdef class Transport:
         if self.eof_again is not None:
             (<Handle>self.eof_again).cancel()
             self.eof_again = None
-        # io_uring: leave the multishot recv armed. A pause that ends within
-        # the same turn then costs nothing; data that does arrive while paused
-        # is stashed and stops the recv (see _stash).
+        # io_uring: defer cancellation until the next _poll(). A pause/resume
+        # pair within the same turn costs no SQE, while a lasting pause stops
+        # multishot recv before the kernel drains the buffer ring into stash.
         if not self.core.uring:
             self._epoll_update()
+        elif self.recv_armed and not self.cancel_sent and not self.pause_queued:
+            self.pause_queued = True
+            self.core.pending_pauses.append(self)
 
     def resume_reading(self):
         if not owned(self.core):
@@ -1653,10 +1665,11 @@ cdef class Transport:
         cdef Core core = self.core
         self.ops -= 1
         self.send_inflight = False
-        if self.closed:
+        if self.closed or self.lost_scheduled:
             self.core._give(&self.fly)
             self._sync_buffered()
-            self._maybe_release()
+            if self.closed:
+                self._maybe_release()
             return
         if res < 0:
             if res == -EAGAIN or res == -EINTR:
@@ -1825,6 +1838,8 @@ cdef class Transport:
 
     cdef _drained(self):
         """Some output left the buffer: finish a close, resume the protocol."""
+        if self.lost_scheduled:
+            return
         cdef bint resume = self.proto_paused and self._buffered() <= self.low
         # What a close or write_eof() waits for comes first: it only
         # schedules, so resume_writing() below is still the first call the
@@ -2152,10 +2167,12 @@ cdef class Transport:
             self._finish_fd_close(fd, sock)
 
     cdef _abandon_fd(self):
-        """Forked child only: close fd without touching critical_section
-        (a dead parent thread may have held ob_mutex on 3.14t)."""
+        """Forked child only: close this process's copies of any open or
+        deferred descriptors without touching critical_section."""
         cdef int fd = self.fd
         cdef object sock = self.sock
+        cdef int def_fd = self.deferred_fd
+        cdef object def_sock = self.deferred_sock
         self.fd = -1
         self.sock = None
         self.fd_refs = 0
@@ -2164,6 +2181,8 @@ cdef class Transport:
         self.deferred_sock = None
         self.in_epoll = False
         self._finish_fd_close(fd, sock)
+        if def_fd >= 0 or def_sock is not None:
+            self._finish_fd_close(def_fd, def_sock)
 
     cdef void _release_fd_ref(self) noexcept:
         cdef int fd = -1
@@ -2313,24 +2332,35 @@ cdef class Listener:
     cdef bint closed
     cdef bint sock_held         # see hold_socket()
     cdef bint close_late        # closed, but the socket stays open until _release()
-    cdef sockaddr_storage peer  # filled in by the accept in progress (one at a time)
-    cdef socklen_t peer_len
+    cdef AcceptBuf *accept_buf  # uring: heap-allocated for OP_ACCEPT; detached if un-reaped at close/move
+    cdef bint accept_unsent     # uring: OP_ACCEPT SQE queued on a ring being replaced (never submitted)
     cdef unsigned long last_turn  # uring: Core.turns when an accept last completed
 
     def __init__(self, *args, **kwargs):
         raise TypeError("ringloop listeners are created by the event loop")
+
+    def __dealloc__(self):
+        if self.accept_buf != NULL:
+            free(self.accept_buf)
+            self.accept_buf = NULL
 
     cdef _arm(self):
         cdef Core core = self.core
         cdef epoll_event ev
         if self.closed or self.armed or self.paused:
             return
-        self.armed = True
         if core.uring:
-            self.peer_len = sizeof(self.peer)
-            ll_prep_accept(&core.ring, self.fd, &self.peer, &self.peer_len, SOCK_NONBLOCK | SOCK_CLOEXEC,
-                           ud_of(self, OP_ACCEPT))
+            if self.accept_buf == NULL:
+                self.accept_buf = <AcceptBuf *>malloc(sizeof(AcceptBuf))
+                if self.accept_buf == NULL:
+                    raise MemoryError()
+            self.armed = True
+            self.accept_unsent = core.moving
+            self.accept_buf.peer_len = sizeof(self.accept_buf.peer)
+            ll_prep_accept(&core.ring, self.fd, &self.accept_buf.peer, &self.accept_buf.peer_len,
+                           SOCK_NONBLOCK | SOCK_CLOEXEC, ud_of(self, OP_ACCEPT))
         else:
+            self.armed = True
             ev.events = EPOLLIN
             ev.data.u64 = epoll_tag(self.fd, self.epoll_gen, False)
             if epoll_ctl(core.epfd, EPOLL_CTL_ADD, self.fd, &ev) < 0:
@@ -2380,6 +2410,7 @@ cdef class Listener:
         cdef bint in_a_row
         if not more:
             self.armed = False
+            self.accept_unsent = False
         try:
             if res >= 0:
                 if self.closed:
@@ -2387,11 +2418,11 @@ cdef class Listener:
                 else:
                     in_a_row = self.core.turns - self.last_turn <= 1
                     self.last_turn = self.core.turns
-                    self.core._accepted(self, res)
+                    self.core._accepted(self, res, &self.accept_buf.peer, self.accept_buf.peer_len)
                     if in_a_row and not self.closed and not self.core.closed:
                         # Connections come faster than turns: take all that
                         # wait. Before the next accept is queued, which uses
-                        # `peer` too.
+                        # `accept_buf` too.
                         self._accept_waiting(1)
             else:
                 self._accept_error(-res)
@@ -2412,6 +2443,8 @@ cdef class Listener:
         has: a turn can be long, and each of them would wait for its own."""
         cdef int i, fd, err, limit
         cdef pollfd more
+        cdef sockaddr_storage peer
+        cdef socklen_t peer_len
         if self.backlog <= 0:
             limit = 1
         elif self.backlog > ACCEPT_BATCH_MAX:
@@ -2427,15 +2460,15 @@ cdef class Listener:
                 more.events = POLLIN
                 if c_poll(&more, 1, 0) == 0:
                     return
-            self.peer_len = sizeof(self.peer)
-            fd = c_accept4(self.fd, <sockaddr *>&self.peer, &self.peer_len, SOCK_NONBLOCK | SOCK_CLOEXEC)
+            peer_len = sizeof(peer)
+            fd = c_accept4(self.fd, <sockaddr *>&peer, &peer_len, SOCK_NONBLOCK | SOCK_CLOEXEC)
             if fd < 0:
                 err = errno
                 if err == ECONNABORTED or err == EINTR:
                     continue
                 self._accept_error(err)
                 return
-            self.core._accepted(self, fd)
+            self.core._accepted(self, fd, &peer, peer_len)
             if self.closed or self.core.closed:
                 return
 
@@ -2465,8 +2498,18 @@ cdef class Listener:
         if not core.uring and self.armed and core.epfd >= 0:
             epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
         self.armed = False
+        self.accept_unsent = False
         self._let_go(True)
         self._release()
+
+    cdef _abandon(self):
+        """Forked child only: forget the listener without touching Core.live."""
+        self.closed = True
+        self.armed = False
+        self.accept_unsent = False
+        self._let_go(self.close_late)
+        self.sock = None
+        self.ctx = None
 
     cdef _let_go(self, bint close):
         if self.sock_held:
@@ -2567,7 +2610,7 @@ cdef class DatagramIO:
     cdef sockaddr_in6 to_raw
     cdef socklen_t to_len
 
-    def __cinit__(self, Core core, int fd, int family, bint connected):
+    def __cinit__(self, Core core not None, int fd, int family, bint connected):
         self.core = core
         self.fd = fd
         self.family = family
@@ -2578,14 +2621,28 @@ cdef class DatagramIO:
         cdef sockaddr_in6 raw
         cdef socklen_t raw_len = sizeof(raw)
         cdef char *buf = self.core._scratch()
-        cdef ssize_t n = c_recvfrom(self.fd, buf, SCRATCH_SIZE, MSG_DONTWAIT, <sockaddr *>&raw, &raw_len)
+        cdef ssize_t n
+        cdef int family
+        memset(&raw, 0, sizeof(raw))
+        n = c_recvfrom(self.fd, buf, SCRATCH_SIZE, MSG_DONTWAIT, <sockaddr *>&raw, &raw_len)
         if n < 0:
             if errno == EAGAIN or errno == EINTR:
                 return None
             raise os_error(errno)
-        if self.from_addr is None or raw_len != self.from_len or memcmp(&raw, &self.from_raw, raw_len):
-            self.from_addr = address_of(&raw)
-            self.from_raw = raw
+        if raw_len > sizeof(raw):
+            raw_len = sizeof(raw)
+        if self.from_addr is None or raw_len != self.from_len or (raw_len > 0 and memcmp(&raw, &self.from_raw, raw_len)):
+            if raw_len < sizeof(unsigned short):
+                self.from_addr = ''
+            else:
+                family = (<sockaddr *><void *>&raw).sa_family
+                if (family == AF_INET and raw_len < sizeof(sockaddr_in)) or (family == AF_INET6 and raw_len < sizeof(sockaddr_in6)):
+                    self.from_addr = ''
+                else:
+                    self.from_addr = address_of(&raw)
+            memset(&self.from_raw, 0, sizeof(self.from_raw))
+            if raw_len > 0:
+                memcpy(&self.from_raw, &raw, raw_len)
             self.from_len = raw_len
         return PyBytes_FromStringAndSize(buf, n), self.from_addr
 
@@ -2723,6 +2780,7 @@ cdef class Core:
     cdef list dirty_spare
     cdef bint send_now         # uring: _flush() calls send() instead of queueing a request (see _flush_dirty)
     cdef list hups             # transports whose "peer closed" poll fired in this run of completions
+    cdef list pending_pauses   # uring: transports paused since the last _poll()
     cdef set live
     cdef FdSlot *fd_table      # flat C lookup for fd < FD_TABLE_MAX
     cdef int fd_table_cap
@@ -2839,12 +2897,13 @@ cdef class Core:
         self.epfd = -1
         self.wakefd = -1
         self.ring.fd = -1
-        self.pwait2 = 1
+        self.pwait2 = 0 if os.environ.get("RINGLOOP_EPOLL_PWAIT2") == "0" else 1
         self.pid = getpid()
         self.watch = {}
         self.dirty = []
         self.dirty_spare = []
         self.hups = []
+        self.pending_pauses = []
         self.live = set()
         self.fds_high = {}
         self.want = backend or os.environ.get("RINGLOOP_BACKEND") or "auto"
@@ -3106,7 +3165,12 @@ cdef class Core:
                     t.ops += 1
             else:
                 l = <Listener>obj
+                if l.armed and not l.accept_unsent:
+                    # An OP_ACCEPT was submitted to the old ring, which tears down
+                    # asynchronously: detach its buffer without free() to prevent kernel UAF.
+                    l.accept_buf = NULL
                 l.armed = False
+                l.accept_unsent = False
                 if l.closed:
                     l._release()
                 else:
@@ -3117,6 +3181,8 @@ cdef class Core:
         for obj in self.live:
             if type(obj) is Transport:
                 (<Transport>obj).send_unsent = False
+            else:
+                (<Listener>obj).accept_unsent = False
 
     def _test_spill(self, unsigned sqes, unsigned fail_submits):
         """Tests only: queue `sqes` no-op requests while the kernel "refuses"
@@ -3145,7 +3211,7 @@ cdef class Core:
         """Close everything (the loop owns the core; see LoopCore._close_core)."""
         cdef Transport t
         cdef Listener l
-        cdef int inflight_sends = 0
+        cdef int inflight_ops = 0
         if self.closed:
             return
         self.closed = True
@@ -3157,9 +3223,12 @@ cdef class Core:
             ll_prep_cancel_everything(&self.ring, OP_IGNORE)
             ll_submit_all(&self.ring)
             for obj in self.live:
-                if type(obj) is Transport and (<Transport>obj).send_inflight and not (<Transport>obj).send_unsent:
-                    inflight_sends += 1
-            self._close_reap(&inflight_sends)
+                if type(obj) is Transport:
+                    if (<Transport>obj).send_inflight and not (<Transport>obj).send_unsent:
+                        inflight_ops += 1
+                elif (<Listener>obj).armed and not (<Listener>obj).accept_unsent:
+                    inflight_ops += 1
+            self._close_reap(&inflight_ops)
         for obj in list(self.live):
             if type(obj) is Transport:
                 t = <Transport>obj
@@ -3194,12 +3263,17 @@ cdef class Core:
                 t._close_fd()
             else:
                 l = <Listener>obj
+                if l.armed and not l.accept_unsent:
+                    # An OP_ACCEPT was not reaped (cross-thread close or reap
+                    # timeout): detach accept_buf without free() to prevent kernel UAF.
+                    l.accept_buf = NULL
                 if not l.closed:
                     l.closed = True
                     l.factory = None
                     l.server = None
                     l.ctx = None
                     l.armed = False
+                    l.accept_unsent = False
                     self._fd_del(l.fd, l)
                     if l.sock is not None:
                         try:
@@ -3211,9 +3285,10 @@ cdef class Core:
             ll_ring_close(&self.ring)
         self._forget_everything()
 
-    cdef void _close_reap(self, int *inflight_sends) noexcept:
+    cdef void _close_reap(self, int *inflight_ops) noexcept:
         """Closing on the ring's thread: close any last-moment accepted fds
-        and wait briefly for in-flight OP_SEND requests to finish before freeing t.fly."""
+        and wait briefly for in-flight OP_SEND and OP_ACCEPT requests to finish
+        before freeing their buffers."""
         cdef ll_ring *ring = &self.ring
         cdef unsigned head, tail
         cdef ll_cqe *cqe
@@ -3221,23 +3296,30 @@ cdef class Core:
         cdef double deadline = monotonic() + 0.1
         cdef double rem
         cdef Transport t
+        cdef Listener l
         while True:
             head = ll_cq_head(ring)
             tail = ll_cq_tail(ring)
             while head != tail:
                 cqe = ll_cqe_at(ring, head)
                 op = <int>(cqe.user_data & OP_MASK)
-                if op == OP_ACCEPT and cqe.res >= 0:
-                    c_close(cqe.res)
+                if op == OP_ACCEPT:
+                    l = <Listener><void *><uintptr_t>(cqe.user_data & ~<uint64_t>OP_MASK)
+                    if cqe.res >= 0:
+                        c_close(cqe.res)
+                    if l.armed and not (cqe.flags & LL_CQE_F_MORE):
+                        l.armed = False
+                        if not l.accept_unsent and inflight_ops[0] > 0:
+                            inflight_ops[0] -= 1
                 elif op == OP_SEND:
                     t = <Transport><void *><uintptr_t>(cqe.user_data & ~<uint64_t>OP_MASK)
                     if t.send_inflight:
                         t.send_inflight = False
-                        if inflight_sends[0] > 0:
-                            inflight_sends[0] -= 1
+                        if not t.send_unsent and inflight_ops[0] > 0:
+                            inflight_ops[0] -= 1
                 head += 1
             ll_cq_advance(ring, head)
-            if inflight_sends[0] <= 0 or ll_unsubmitted(ring) != 0:
+            if inflight_ops[0] <= 0 or ll_unsubmitted(ring) != 0:
                 break
             rem = deadline - monotonic()
             if rem <= 0:
@@ -3257,6 +3339,7 @@ cdef class Core:
         self.dirty.clear()
         self.dirty_spare.clear()
         self.hups.clear()
+        self.pending_pauses.clear()
         self.watch.clear()
         self.tls_mv = None
         self.tls_buf = None
@@ -3282,7 +3365,7 @@ cdef class Core:
         self.closed = True
         ll_store_u64(&self.owner, 0)
         if self.ring.fd >= 0:
-            ll_ring_close(&self.ring)  # unmaps and closes: nothing is submitted
+            ll_ring_abandon(&self.ring)  # drop fd; skip munmap for MADV_DONTFORK regions
         if self.epfd >= 0:
             c_close(self.epfd)
             self.epfd = -1
@@ -3298,9 +3381,7 @@ cdef class Core:
                 t._abandon_fd()
             else:
                 l = <Listener>obj
-                l.closed = True
-                l.armed = False
-                l._release()
+                l._abandon()
         if self.fd_table != NULL:
             memset(self.fd_table, 0, self.fd_table_cap * sizeof(FdSlot))
         # Rebind containers instead of .clear() (on 3.14t a dead parent thread
@@ -3310,6 +3391,7 @@ cdef class Core:
         self.dirty = []
         self.dirty_spare = []
         self.hups = []
+        self.pending_pauses = []
         self.watch = {}
         self.tls_mv = None
         self.tls_buf = None
@@ -3524,7 +3606,7 @@ cdef class Core:
         elif holder is None:
             sock.close()
 
-    cdef _accepted(self, Listener l, int fd):
+    cdef _accepted(self, Listener l, int fd, const void *peer, socklen_t peer_len):
         cdef Transport t = None
         cdef SSLTransport tls
         cdef bint owned_fd = False
@@ -3552,7 +3634,7 @@ cdef class Core:
                 t.family = l.family
                 t.socktype = l.socktype
                 t.proto = l.proto
-                t._set_peer(&l.peer, l.peer_len)
+                t._set_peer(peer, peer_len)
                 t._init(self, fd, None, protocol, None, l.server, ctx)
                 owned_fd = True
                 t._connection_made_now()
@@ -3611,6 +3693,17 @@ cdef class Core:
                 self.dirty[0:0] = dirty[i:]
             dirty.clear()
 
+    cdef _cancel_paused(self):
+        cdef list paused = self.pending_pauses
+        cdef Transport t
+        cdef Py_ssize_t i, n = PyList_GET_SIZE(paused)
+        self.pending_pauses = []
+        for i in range(n):
+            t = <Transport>(<PyListObject *>paused).ob_item[i]
+            t.pause_queued = False
+            if not t.closed and not t.closing and not t.reading and t.recv_armed and not t.cancel_sent:
+                t._cancel_recv()
+
     cdef _poll(self, double timeout):
         """One I/O turn. timeout < 0 waits without limit, 0 does not wait."""
         cdef int64_t ns = -1
@@ -3635,6 +3728,8 @@ cdef class Core:
                 self._epoll_turn(ns)
             # else only the wake-up fd is in the set, and it is for ending a wait.
             return
+        if PyList_GET_SIZE(self.pending_pauses):
+            self._cancel_paused()
         if not self.epoll_armed:
             ll_prep_poll(&self.ring, self.epfd, POLLIN, OP_EPOLL)
             self.epoll_armed = True
@@ -3683,7 +3778,7 @@ cdef class Core:
         cdef Listener l
         cdef PyObject *ctx
         cdef PyObject *entered = NULL   # context we are inside; we own a reference
-        cdef bint debug = (<LoopCore>self.loop)._debug
+        cdef bint debug = ll_load_int_relaxed(&(<LoopCore>self.loop)._debug_flag)
         cdef double t0 = 0.0, dt
         # Consecutive completions that share a context (those of one
         # connection) run inside a single Enter/Exit.
@@ -3787,7 +3882,7 @@ cdef class Core:
         cdef Handle h
         cdef dict watch = self.watch
         cdef bint native = not self.uring
-        cdef bint debug = (<LoopCore>self.loop)._debug
+        cdef bint debug = ll_load_int_relaxed(&(<LoopCore>self.loop)._debug_flag)
         cdef double t0 = 0.0, dt
         cdef Transport t
         cdef Listener l
@@ -4272,10 +4367,18 @@ cdef class LoopCore:
     cdef list inbox_spare            # the other list of the pair (empty between drains)
     cdef int posted                  # atomic: inbox is not empty
     cdef bint draining               # _drain_inbox is running (a finalizer may schedule meanwhile)
-    cdef public bint _debug
+    cdef int _debug_flag             # atomic relaxed for cross-thread get_debug()/set_debug()
     cdef public double slow_callback_duration  # debug mode: log callbacks that take longer (seconds)
     cdef readonly Handle _current_handle       # debug mode: the handle being run
     cdef object _task_factory
+
+    @property
+    def _debug(self):
+        return bool(ll_load_int_relaxed(&self._debug_flag))
+
+    @_debug.setter
+    def _debug(self, value):
+        ll_store_int_relaxed(&self._debug_flag, 1 if value else 0)
 
     def __cinit__(self, *args, **kwargs):
         self.ready = []
@@ -4427,14 +4530,14 @@ cdef class LoopCore:
 
     def call_soon(self, callback, *args, context=None):
         cdef Handle h = self._handle(callback, args, context)
-        if self._debug:
+        if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, "call_soon")
         self._schedule(h)
         return h
 
     def call_soon_threadsafe(self, callback, *args, context=None):
         cdef Handle h = self._handle(callback, args, context)
-        if self._debug:
+        if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, "call_soon_threadsafe")
         self._schedule(h)
         return h
@@ -4462,7 +4565,7 @@ cdef class LoopCore:
         h.context = PyContext_CopyCurrent() if context is None else context
         h.loop = self
         h._when = when
-        if self._debug:
+        if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, method)
         if self._on_loop_thread():
             if ll_load_int(&self.posted):
@@ -4494,7 +4597,7 @@ cdef class LoopCore:
         if not owned(self._core):
             return self._core._claimed_call(LoopCore.add_reader, (self, fd, callback) + args)
         h = self._handle(callback, args, None)
-        if self._debug:
+        if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, "add_reader")
         self._core._watch_add(self._fileno(fd), 0, h)
         return h
@@ -4513,7 +4616,7 @@ cdef class LoopCore:
         if not owned(self._core):
             return self._core._claimed_call(LoopCore.add_writer, (self, fd, callback) + args)
         h = self._handle(callback, args, None)
-        if self._debug:
+        if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, "add_writer")
         self._core._watch_add(self._fileno(fd), 1, h)
         return h
@@ -4568,10 +4671,10 @@ cdef class LoopCore:
                 return
 
     def get_debug(self):
-        return self._debug
+        return bool(ll_load_int_relaxed(&self._debug_flag))
 
     def set_debug(self, enabled):
-        self._debug = enabled
+        ll_store_int_relaxed(&self._debug_flag, 1 if enabled else 0)
 
     def _run_turns(self):
         """Run until stop(). The caller has set the running loop."""
@@ -4775,7 +4878,7 @@ cdef class LoopCore:
         cdef tuple hargs
         cdef Py_ssize_t nargs
         try:
-            if self._debug:
+            if ll_load_int_relaxed(&self._debug_flag):
                 while i < n:
                     h = <Handle>(<PyListObject *>batch).ob_item[i]
                     Py_INCREF(None)
