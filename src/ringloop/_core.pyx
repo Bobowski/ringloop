@@ -3301,19 +3301,20 @@ cdef class Core:
         if self.closed:
             return
         self.closed = True
-        if self.uring and self.ring.fd >= 0 and self.ring_thread == ll_thread_token():
-            # Cancel everything and let the kernel finish it now. A request
-            # holds its socket open: without this a listening address stays
-            # taken, and peers see no end, until the kernel has torn the ring
-            # down in the background (tens of milliseconds).
-            ll_prep_cancel_everything(&self.ring, OP_IGNORE)
-            ll_submit_all(&self.ring)
-            for obj in self.live:
-                if type(obj) is Transport:
-                    if (<Transport>obj).send_inflight and not (<Transport>obj).send_unsent:
+        if self.uring and self.ring.fd >= 0:
+            if self.ring_thread == ll_thread_token():
+                # Cancel everything and let the kernel finish it now. A request
+                # holds its socket open: without this a listening address stays
+                # taken, and peers see no end, until the kernel has torn the ring
+                # down in the background (tens of milliseconds).
+                ll_prep_cancel_everything(&self.ring, OP_IGNORE)
+                ll_submit_all(&self.ring)
+                for obj in self.live:
+                    if type(obj) is Transport:
+                        if (<Transport>obj).send_inflight and not (<Transport>obj).send_unsent:
+                            inflight_ops += 1
+                    elif (<Listener>obj).armed and not (<Listener>obj).accept_unsent:
                         inflight_ops += 1
-                elif (<Listener>obj).armed and not (<Listener>obj).accept_unsent:
-                    inflight_ops += 1
             self._close_reap(&inflight_ops)
         for obj in list(self.live):
             if type(obj) is Transport:
@@ -3890,8 +3891,8 @@ cdef class Core:
                 op = <int>(ud & OP_MASK)
                 if op == OP_RECV or op == OP_SEND or op == OP_WRITABLE or op == OP_HUP or op == OP_READABLE:
                     t = <Transport><void *><uintptr_t>(ud & ~<uint64_t>OP_MASK)
+                    ctx = <PyObject *>t.ctx if t.ctx is not None else NULL
                     if op == OP_RECV or op == OP_READABLE or (op == OP_SEND and t.proto_paused):
-                        ctx = <PyObject *>t.ctx if t.ctx is not None else NULL
                         if ctx != entered:
                             if entered != NULL:
                                 prev = entered
@@ -3904,6 +3905,13 @@ cdef class Core:
                                 context_enter(ctx)
                                 Py_INCREF(<object>ctx)
                                 entered = ctx
+                    elif entered != NULL and ctx != entered:
+                        prev = entered
+                        entered = NULL
+                        try:
+                            context_exit(prev)
+                        finally:
+                            Py_DECREF(<object>prev)
                     if debug:
                         t0 = monotonic()
                     if op == OP_RECV:
@@ -3922,6 +3930,13 @@ cdef class Core:
                             logging.getLogger("asyncio").warning(
                                 "Executing %r took %.3f seconds", t, dt)
                 elif op == OP_ACCEPT:
+                    if entered != NULL:
+                        prev = entered
+                        entered = NULL
+                        try:
+                            context_exit(prev)
+                        finally:
+                            Py_DECREF(<object>prev)
                     l = <Listener><void *><uintptr_t>(ud & ~<uint64_t>OP_MASK)
                     if debug:
                         t0 = monotonic()
@@ -3969,6 +3984,7 @@ cdef class Core:
         cdef object obj
         cdef tuple high_entry
         cdef PyObject *ctx
+        cdef PyObject *prev
         cdef PyObject *entered = NULL   # as in _run_completions
         cdef list ent
         cdef Handle h
@@ -4030,9 +4046,12 @@ cdef class Core:
                         ctx = <PyObject *>t.ctx if t.ctx is not None else NULL
                         if ctx != entered:
                             if entered != NULL:
-                                context_exit(entered)
-                                Py_DECREF(<object>entered)
+                                prev = entered
                                 entered = NULL
+                                try:
+                                    context_exit(prev)
+                                finally:
+                                    Py_DECREF(<object>prev)
                             if ctx != NULL:
                                 context_enter(ctx)
                                 Py_INCREF(<object>ctx)
@@ -4046,6 +4065,13 @@ cdef class Core:
                                 logging.getLogger("asyncio").warning(
                                     "Executing %r took %.3f seconds", t, dt)
                     else:
+                        if entered != NULL:
+                            prev = entered
+                            entered = NULL
+                            try:
+                                context_exit(prev)
+                            finally:
+                                Py_DECREF(<object>prev)
                         l = <Listener>obj
                         if debug:
                             t0 = monotonic()
@@ -4056,6 +4082,13 @@ cdef class Core:
                                 logging.getLogger("asyncio").warning(
                                     "Executing accept on %r took %.3f seconds", l.sock, dt)
                     continue
+                if entered != NULL:
+                    prev = entered
+                    entered = NULL
+                    try:
+                        context_exit(prev)
+                    finally:
+                        Py_DECREF(<object>prev)
                 ent = watch.get(fd)
                 if ent is None or <uint32_t>ent[2] != gen:
                     continue

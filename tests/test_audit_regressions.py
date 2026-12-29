@@ -1646,3 +1646,491 @@ def test_sock_sendall_large_payload_single_registration(backend):
         return bytes(out)
 
     run(main(), backend)
+
+
+# -- 2026-12 Step 2 Linux-backed audit regressions (H1-H9, H11) ---------------
+
+
+def test_h1_context_isolation_across_cqes(backend):
+    import contextvars
+    import logging
+
+    tenant = contextvars.ContextVar("tenant", default="NONE")
+
+    # Case 1: debug slow-callback log on accept must not inherit previous connection's context.
+    seen_accept = []
+
+    class Filter(logging.Filter):
+        def filter(self, record):
+            if "Executing accept on" in record.getMessage():
+                seen_accept.append(tenant.get())
+            return True
+
+    async def main_debug():
+        loop = asyncio.get_running_loop()
+        loop.set_debug(True)
+        loop.slow_callback_duration = 0.0
+        lg = logging.getLogger("asyncio")
+        flt = Filter()
+        lg.addFilter(flt)
+        try:
+            ctx_a = contextvars.copy_context()
+            ctx_a.run(tenant.set, "TENANT_A_SECRET")
+            done = loop.create_future()
+
+            class Echo(asyncio.Protocol):
+                def connection_made(self, t):
+                    self.t = t
+
+                def data_received(self, data):
+                    self.t.write(data)
+                    if not done.done():
+                        done.set_result(None)
+
+            srv = await loop.create_server(Echo, HOST, 0)
+            port = srv.sockets[0].getsockname()[1]
+            ct_holder = []
+
+            async def connect_a():
+                t, _ = await loop.create_connection(Echo, HOST, port)
+                ct_holder.append(t)
+                t.write(b"hi")
+
+            task_a = ctx_a.run(loop.create_task, connect_a())
+            await task_a
+            # Trigger a second connection accept in the same turn batch as A's recv.
+            c_b = socket.create_connection((HOST, port))
+            await asyncio.wait_for(done, 5)
+            await asyncio.sleep(0.02)
+            c_b.close()
+            for t in ct_holder:
+                t.abort()
+            srv.close()
+            await srv.wait_closed()
+        finally:
+            lg.removeFilter(flt)
+            loop.set_debug(False)
+
+    run(main_debug(), backend)
+    assert "TENANT_A_SECRET" not in seen_accept
+
+    # Case 2: non-debug sock.close() during unpaused OP_SEND completion (uring).
+    if backend == "uring":
+        seen_close = []
+
+        class AuditSocket(socket.socket):
+            def close(self):
+                seen_close.append(tenant.get())
+                super().close()
+
+        async def main_nondebug():
+            loop = asyncio.get_running_loop()
+            ctx_a = contextvars.copy_context()
+            ctx_a.run(tenant.set, "TENANT_A_NONDEBUG")
+            ctx_b = contextvars.copy_context()
+            ctx_b.run(tenant.set, "TENANT_B")
+
+            a1, a2 = socket.socketpair()
+            a1.setblocking(False)
+            a2.setblocking(False)
+            b1_raw, b2 = socket.socketpair()
+            b1 = AuditSocket(fileno=b1_raw.detach())
+            b1.setblocking(False)
+            b2.setblocking(False)
+            try:
+                ta, _ = await ctx_a.run(loop.create_connection, Recorder, sock=a1)
+                tb, _ = await ctx_b.run(loop.create_connection, Recorder, sock=b1)
+                tb.write(b"x" * 1024)
+                tb.close()
+                a2.send(b"hello-a")
+                await asyncio.sleep(0.05)
+                ta.abort()
+                await asyncio.sleep(0.02)
+            finally:
+                a2.close()
+                b2.close()
+
+        run(main_nondebug(), backend)
+        assert "TENANT_A_NONDEBUG" not in seen_close
+
+
+def test_h2_cross_thread_close_does_not_leak_accepted_fd():
+    if not ringloop.NATIVE:
+        pytest.skip("native extension only")
+    from ringloop._core import uring_probe
+
+    if uring_probe() is not None:
+        pytest.skip("io_uring not available")
+
+    def fd_count():
+        return len(os.listdir("/proc/self/fd"))
+
+    for _ in range(3):
+        loop = ringloop.new_event_loop(backend="uring")
+        srv = loop.run_until_complete(loop.create_server(Recorder, HOST, 0))
+        port = srv.sockets[0].getsockname()[1]
+        loop.run_until_complete(asyncio.sleep(0))
+        base_fds = fd_count()
+        client = socket.create_connection((HOST, port))
+        # Ensure kernel posts OP_ACCEPT CQE into the CQ without draining it on Python callbacks.
+        time.sleep(0.02)
+        t = threading.Thread(target=loop.close)
+        t.start()
+        t.join(5)
+        assert not t.is_alive()
+        client.close()
+        # Allow the test's own listener/client sockets to be accounted for: no leaked accepted fd.
+        after_fds = fd_count()
+        assert after_fds <= base_fds, f"leaked accepted fd: before={base_fds}, after={after_fds}"
+
+
+def test_h3_server_wait_closed_does_not_leak_cancelled_waiters(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        srv = await loop.create_server(Recorder, HOST, 0)
+        port = srv.sockets[0].getsockname()[1]
+        t, p = await loop.create_connection(Recorder, HOST, port)
+        srv.close()
+        for _ in range(20):
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(srv.wait_closed(), 0.001)
+        assert len(srv._waiters) == 0
+        t.abort()
+        await asyncio.wait_for(p.lost, 5)
+        await asyncio.wait_for(srv.wait_closed(), 5)
+
+    run(main(), backend)
+
+
+def test_h4_happy_eyeballs_cancel_closes_winning_socket(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        srv = await loop.create_server(Recorder, HOST, 0)
+        port = srv.sockets[0].getsockname()[1]
+        opened = []
+        loser_started = asyncio.Event()
+        release_loser = asyncio.Event()
+        orig_connect_one = loop._connect_one
+
+        async def fake_connect_one(info, local_infos):
+            if info[4][1] == port:
+                s = await orig_connect_one(info, local_infos)
+                opened.append(s)
+                return s
+            loser_started.set()
+            try:
+                await release_loser.wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)
+                raise
+            raise OSError("loser failed")
+
+        orig_resolve = loop._resolve
+
+        async def fake_resolve(*args, **kwargs):
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (HOST, port + 1)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", (HOST, port)),
+            ]
+
+        loop._connect_one = fake_connect_one
+        loop._resolve = fake_resolve
+        try:
+            task = loop.create_task(
+                loop.create_connection(Recorder, "example.test", port, happy_eyeballs_delay=0.01)
+            )
+            await asyncio.wait_for(loser_started.wait(), 5)
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            for s in opened:
+                assert s.fileno() == -1
+        finally:
+            loop._connect_one = orig_connect_one
+            loop._resolve = orig_resolve
+            release_loser.set()
+            srv.close()
+            await srv.wait_closed()
+
+    run(main(), backend)
+
+
+def test_h5_h6_tls_large_bytearray_pause_and_exception_handler(backend, tls):
+    server_ctx, client_ctx = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        handler_calls = []
+        loop.set_exception_handler(lambda _, ctx: handler_calls.append(ctx))
+
+        ba = bytearray()
+        pause_excs = []
+
+        class BigResizeOnPause(Recorder):
+            def pause_writing(self):
+                super().pause_writing()
+                try:
+                    ba.clear()
+                except BaseException as exc:
+                    pause_excs.append(exc)
+                raise RuntimeError("app-pause-big")
+
+        # Use a mock SSL engine so no peer handshake is needed and pause_writing triggers deterministically.
+        class PassEngine:
+            def __init__(self, incoming, outgoing):
+                self._outgoing = outgoing
+
+            def do_handshake(self):
+                pass
+
+            def getpeercert(self):
+                return None
+
+            cipher = compression = getpeercert
+
+            def pending(self):
+                return 0
+
+            def read(self, size, buffer=None):
+                raise ssl.SSLWantReadError
+
+            def write(self, data):
+                self._outgoing.write(data)
+                return len(data)
+
+            def unwrap(self):
+                raise ssl.SSLWantReadError
+
+        class PassCtx(ssl.SSLContext):
+            def wrap_bio(self, incoming, outgoing, **kwargs):
+                return PassEngine(incoming, outgoing)
+
+        for label, size in (("small", 128 * 1024), ("big", 400 * 1024)):
+            handler_calls.clear()
+            pause_excs.clear()
+            ba = bytearray(b"B" * size)
+            c, p_sock = _tcp_pair_small_buf(4096)
+            t, proto = await loop.create_connection(
+                BigResizeOnPause, sock=c, ssl=PassCtx(ssl.PROTOCOL_TLS_CLIENT),
+                server_hostname="localhost",
+            )
+            t.set_write_buffer_limits(high=1024, low=256)
+            t.write(ba)
+            assert pause_excs == [], f"{label}: {pause_excs}"
+            assert any(
+                isinstance(ctx.get("exception"), RuntimeError)
+                and ctx.get("transport") is t
+                and ctx.get("protocol") is proto
+                for ctx in handler_calls
+            ), (label, handler_calls)
+            t.abort()
+            p_sock.close()
+            await asyncio.wait_for(proto.lost, 5)
+
+    run(main(), backend)
+
+
+def test_h7_tls_buffered_protocol_reentrant_buffer_hook(backend):
+    for stage in ("first", "second"):
+        for action in ("pause", "switch", "abort"):
+            async def main(stage=stage, action=action):
+                loop = asyncio.get_running_loop()
+                switched = []
+                updated = []
+
+                class Engine:
+                    def __init__(self, incoming, outgoing):
+                        self.incoming = incoming
+
+                    def do_handshake(self):
+                        pass
+
+                    def getpeercert(self):
+                        return None
+
+                    cipher = compression = getpeercert
+
+                    def pending(self):
+                        return 0
+
+                    def read(self, size, buffer=None):
+                        if not self.incoming.pending:
+                            raise ssl.SSLWantReadError
+                        data = self.incoming.read(size)
+                        if buffer is None:
+                            return data
+                        mv = memoryview(buffer)
+                        mv[:len(data)] = data
+                        return len(data)
+
+                    def write(self, data):
+                        return len(data)
+
+                    def unwrap(self):
+                        raise ssl.SSLWantReadError
+
+                class Ctx(ssl.SSLContext):
+                    def wrap_bio(self, incoming, outgoing, **kwargs):
+                        return Engine(incoming, outgoing)
+
+                new_lost = loop.create_future()
+
+                class NewProto(asyncio.Protocol):
+                    def data_received(self, data):
+                        switched.append(data)
+
+                    def connection_lost(self, exc):
+                        if not new_lost.done():
+                            new_lost.set_result(exc)
+
+                class TrickBuf:
+                    def __init__(self, transport):
+                        self.raw = bytearray(64)
+                        self.transport = transport
+                        self.calls = 0
+
+                    def __buffer__(self, flags):
+                        self.calls += 1
+                        if (stage == "first" and self.calls == 1) or (stage == "second" and self.calls == 2):
+                            if action == "pause":
+                                self.transport.pause_reading()
+                            elif action == "switch":
+                                self.transport.set_protocol(NewProto())
+                            else:
+                                self.transport.abort()
+                        return memoryview(self.raw)
+
+                class BufProto(asyncio.BufferedProtocol):
+                    def connection_made(self, t):
+                        self.t = t
+                        self.lost = loop.create_future()
+
+                    def get_buffer(self, sizehint):
+                        return TrickBuf(self.t)
+
+                    def buffer_updated(self, nbytes):
+                        updated.append(nbytes)
+
+                    def connection_lost(self, exc):
+                        if not self.lost.done():
+                            self.lost.set_result(exc)
+
+                cli, peer = _tcp_pair_small_buf(4096)
+                t, p = await loop.create_connection(
+                    BufProto, sock=cli, ssl=Ctx(ssl.PROTOCOL_TLS_CLIENT),
+                    server_hostname="localhost",
+                )
+                peer.send(b"secret-payload")
+                await asyncio.sleep(0.05)
+                if stage == "second" and action == "pause":
+                    assert updated == [14] and not t.is_reading()
+                else:
+                    assert updated == [], (stage, action, updated)
+                if stage == "first" and action == "switch":
+                    assert switched == [b"secret-payload"]
+                t.abort()
+                peer.close()
+                await asyncio.wait_for(new_lost if action == "switch" else p.lost, 5)
+
+            run(main(), backend)
+
+
+def test_h8_ssl_close_after_loop_closed(backend, tls):
+    server_ctx, client_ctx = tls
+    loop = ringloop.new_event_loop(backend=backend)
+    server, port = loop.run_until_complete(serve(Recorder, ssl=server_ctx))
+    t, p = loop.run_until_complete(
+        loop.create_connection(Recorder, HOST, port, ssl=client_ctx, server_hostname="localhost")
+    )
+    loop.close()
+    assert t.is_closing() is True
+    t.close()  # Must not raise RuntimeError("Event loop is closed")
+
+
+def test_h9_process_transport_close_after_loop_closed_no_warnings(backend):
+    import subprocess
+    import sys
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # Unstarted _connect_pipes
+        loop = ringloop.new_event_loop(backend=backend)
+        errors = []
+        loop.set_exception_handler(lambda _, ctx: errors.append(ctx.get("message", "")))
+        tr = ringloop.extras.ProcessTransport(
+            loop, asyncio.SubprocessProtocol(),
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            False, subprocess.PIPE, subprocess.PIPE, subprocess.PIPE, 0,
+        )
+        loop.close()
+        tr.close()
+        del tr
+        gc.collect()
+        # Started _connect_pipes
+        loop2 = ringloop.new_event_loop(backend=backend)
+        errors2 = []
+        loop2.set_exception_handler(lambda _, ctx: errors2.append(ctx.get("message", "")))
+        tr2 = ringloop.extras.ProcessTransport(
+            loop2, asyncio.SubprocessProtocol(),
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            False, subprocess.PIPE, subprocess.PIPE, subprocess.PIPE, 0,
+        )
+        loop2.run_until_complete(asyncio.sleep(0))
+        loop2.close()
+        tr2.close()
+        del tr2
+        gc.collect()
+
+    rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert rt_warns == [], [str(w.message) for w in rt_warns]
+    assert not any("Task was destroyed" in m for m in errors + errors2), errors + errors2
+
+
+def test_h11_sock_sendall_and_recv_edge_cases(backend):
+    class BytesSub(bytes):
+        pass
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        try:
+            await loop.sock_sendall(a, b"")
+            await loop.sock_sendall(a, BytesSub(b"sub"))
+            assert await loop.sock_recv(b, 16) == b"sub"
+            await loop.sock_sendall(a, bytearray(b"ba"))
+            assert await loop.sock_recv(b, 16) == b"ba"
+            mv2d = memoryview(b"abcd").cast("B", (2, 2))
+            await loop.sock_sendall(a, mv2d)
+            assert await loop.sock_recv(b, 16) == b"abcd"
+            mv0d = memoryview(b"z").cast("B", ())
+            await loop.sock_sendall(a, mv0d)
+            assert await loop.sock_recv(b, 16) == b"z"
+            # Blocking socket rejected in debug mode.
+            loop.set_debug(True)
+            a.setblocking(True)
+            with pytest.raises(ValueError, match="non-blocking"):
+                await loop.sock_sendall(a, b"x")
+            with pytest.raises(ValueError, match="non-blocking"):
+                await loop.sock_recv(a, 1)
+            a.setblocking(False)
+            loop.set_debug(False)
+            # Cancellation while waiting on sock_recv cleans up cleanly.
+            t = loop.create_task(loop.sock_recv(b, 16))
+            await asyncio.sleep(0.01)
+            t.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t
+            # BrokenPipe/ConnectionReset propagation.
+            b.close()
+            with pytest.raises(ConnectionError):
+                for _ in range(100):
+                    await loop.sock_sendall(a, b"x" * 65536)
+        finally:
+            a.close()
+            b.close()
+
+    run(main(), backend)

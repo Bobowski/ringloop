@@ -586,11 +586,11 @@ def test_epoll_keyboard_interrupt_in_resume_writing_does_not_spin():
                 except OSError:
                     pass
             th = threading.Thread(target=drain, daemon=True)
-            th.start()
             return t, acc, th
 
         loop = ringloop.new_event_loop(backend="epoll")
         t, acc, th = loop.run_until_complete(main())
+        th.start()
         try:
             loop.run_until_complete(asyncio.sleep(2))
         except KeyboardInterrupt:

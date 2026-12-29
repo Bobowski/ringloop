@@ -9,6 +9,7 @@ two system calls are in the core (`_core.DatagramIO`).
 import asyncio
 import collections
 import errno
+import inspect
 import logging
 import os
 import signal
@@ -556,7 +557,7 @@ class ProcessTransport(asyncio.SubprocessTransport):
             for callback, data in self._pending_calls:
                 loop.call_soon(callback, *data)
             self._pending_calls = None
-        except (SystemExit, KeyboardInterrupt):
+        except (SystemExit, KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException as exc:
             self._close_connected_pipes(self._loop.is_closed())
@@ -679,9 +680,16 @@ class ProcessTransport(asyncio.SubprocessTransport):
             return
         self._closed = True
         connect_task = getattr(self, "_connect_task", None)
-        if connect_task is not None and not connect_task.done():
-            connect_task.cancel()
         loop_closed = self._loop.is_closed()
+        if connect_task is not None and not connect_task.done():
+            if not loop_closed:
+                connect_task.cancel()
+            else:
+                connect_task._log_destroy_pending = False
+                coro = connect_task.get_coro()
+                if (coro is not None and inspect.iscoroutine(coro)
+                        and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED):
+                    coro.close()
         self._close_connected_pipes(loop_closed)
         self._close_unhanded_pipes()
         proc = self._proc

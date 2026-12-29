@@ -159,7 +159,7 @@ class Server(asyncio.AbstractServer):
         self._loop = loop
         self._sockets = sockets
         self._clients = set()
-        self._waiters = []
+        self._waiters = set()
         self._protocol_factory = protocol_factory
         self._backlog = backlog
         self._ssl_context = ssl_context
@@ -310,8 +310,12 @@ class Server(asyncio.AbstractServer):
         if self._waiters is None:
             return
         waiter = self._loop.create_future()
-        self._waiters.append(waiter)
-        await waiter
+        self._waiters.add(waiter)
+        try:
+            await waiter
+        finally:
+            if self._waiters is not None:
+                self._waiters.discard(waiter)
 
 
 class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[misc]
@@ -755,14 +759,14 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
 
     # -- sock_* --------------------------------------------------------------
 
-    async def _sock_io(self, sock, writing, attempt):
-        """Run `attempt()` now, or each time the socket becomes ready."""
+    async def _sock_io(self, sock, writing, method, *args):
+        """Run `method(*args)` now, or each time the socket becomes ready."""
         if type(sock) is not socket.socket:  # asked first: isinstance() is slow to say no
             _check_not_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:  # as asyncio: checked in debug mode
             raise ValueError("the socket must be non-blocking")
         try:
-            return attempt()
+            return method(*args)
         except (BlockingIOError, InterruptedError):
             pass
         future = self.create_future()
@@ -772,7 +776,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             if future.done():
                 return
             try:
-                result = attempt()
+                result = method(*args)
             except (BlockingIOError, InterruptedError):
                 return
             except (SystemExit, KeyboardInterrupt):
@@ -800,41 +804,89 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             self.remove_reader(fd)
 
     async def sock_recv(self, sock, n):
-        return await self._sock_io(sock, False, lambda: sock.recv(n))
+        if type(sock) is not socket.socket:
+            _check_not_ssl_socket(sock)
+        if self._debug and sock.gettimeout() != 0:
+            raise ValueError("the socket must be non-blocking")
+        try:
+            return sock.recv(n)
+        except (BlockingIOError, InterruptedError):
+            pass
+        future = self.create_future()
+        fd = sock.fileno()
+
+        def ready():
+            if future.done():
+                return
+            try:
+                result = sock.recv(n)
+            except (BlockingIOError, InterruptedError):
+                return
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+        handle = self.add_reader(fd, ready)
+        try:
+            return await future
+        finally:
+            self._unwatch(fd, False, handle)
 
     async def sock_recv_into(self, sock, buf):
-        return await self._sock_io(sock, False, lambda: sock.recv_into(buf))
+        return await self._sock_io(sock, False, sock.recv_into, buf)
 
     async def sock_recvfrom(self, sock, bufsize):
-        return await self._sock_io(sock, False, lambda: sock.recvfrom(bufsize))
+        return await self._sock_io(sock, False, sock.recvfrom, bufsize)
 
     async def sock_recvfrom_into(self, sock, buf, nbytes=0):
         if not nbytes:
             nbytes = len(buf)
-        return await self._sock_io(sock, False, lambda: sock.recvfrom_into(buf, nbytes))
+        return await self._sock_io(sock, False, sock.recvfrom_into, buf, nbytes)
 
     async def sock_sendall(self, sock, data):
-        _check_not_ssl_socket(sock)
+        if type(sock) is not socket.socket:
+            _check_not_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:
             raise ValueError("the socket must be non-blocking")
+        blocked = False
+        sent = 0
+        if type(data) is bytes:
+            if not data:
+                return
+            try:
+                sent = sock.send(data)
+            except (BlockingIOError, InterruptedError):
+                blocked = True
+            else:
+                if sent == len(data):
+                    return
         raw_view = memoryview(data)
         view = raw_view
         try:
             if raw_view.ndim != 1 or raw_view.format != "B":
                 view = raw_view.cast("B")
-            if not view.nbytes:
-                return
-            while view.nbytes:
-                try:
-                    sent = sock.send(view)
-                except (BlockingIOError, InterruptedError):
-                    break
+            if sent:
                 next_view = view[sent:]
                 if view is not raw_view:
                     view.release()
                 view = next_view
-            else:
+            if not view.nbytes:
                 return
+            if not blocked:
+                while view.nbytes:
+                    try:
+                        sent = sock.send(view)
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    next_view = view[sent:]
+                    if view is not raw_view:
+                        view.release()
+                    view = next_view
+                else:
+                    return
             future = self.create_future()
             fd = sock.fileno()
 
@@ -869,7 +921,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             raw_view.release()
 
     async def sock_sendto(self, sock, data, address):
-        return await self._sock_io(sock, True, lambda: sock.sendto(data, address))
+        return await self._sock_io(sock, True, sock.sendto, data, address)
 
     async def sock_accept(self, sock):
         def attempt():
@@ -1059,16 +1111,31 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
                     # The race also reports the CancelledError of each
                     # attempt it cancelled: the errors that count are kept
                     # here.
+                    won = []
+
                     async def attempt(info):
                         try:
-                            return await self._connect_one(info, local_infos)
+                            s = await self._connect_one(info, local_infos)
                         except OSError as exc:
                             errors.append(exc)
                             raise
+                        won.append(s)
+                        return s
 
-                    sock = (await staggered_race(
-                        [functools.partial(attempt, info) for info in infos],
-                        happy_eyeballs_delay, loop=self))[0]
+                    try:
+                        sock = (await staggered_race(
+                            [functools.partial(attempt, info) for info in infos],
+                            happy_eyeballs_delay, loop=self))[0]
+                    except BaseException:
+                        for s in won:
+                            s.close()
+                        raise
+                    else:
+                        for s in won:
+                            if s is not sock:
+                                s.close()
+                    finally:
+                        won.clear()
                 if sock is None:
                     if not errors:
                         # Every attempt of the race failed with something else
