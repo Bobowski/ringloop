@@ -267,6 +267,7 @@ def test_answers_during_tls_shutdown_drain_and_finish(backend):
         assert kept < KEPT
         server.transport.close()
         await read_answers(peer, ASKED, b"?" * (ASKED - sent))
+        peer.shutdown(socket.SHUT_WR)
         lost = await asyncio.wait_for(server.lost, 5)
         assert lost is None
         peer.close()

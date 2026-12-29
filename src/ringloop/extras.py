@@ -753,9 +753,9 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
         self._io = None  # set: sendto() may try the core first
         self._recvfrom = self._sock_recvfrom
         if sock.family in (socket.AF_INET, socket.AF_INET6):
-            io = DatagramIO(loop._core, self._fileno, sock.family, bool(self._extra["peername"]))
+            io = DatagramIO(loop._core, self._fileno, sock.family, self._extra["peername"] is not None)
             self._recvfrom = io.recvfrom
-            if not address or self._extra["peername"]:
+            if not address or self._extra["peername"] is not None:
                 self._io = io
         hold_socket(sock)
         loop.call_soon(protocol.connection_made, self)
@@ -839,7 +839,7 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
             return
         if not self._buffer:
             try:
-                if self._extra["peername"]:
+                if self._extra["peername"] is not None:
                     self._sock.send(data)
                 else:
                     self._sock.sendto(data, addr)
@@ -865,7 +865,7 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
             data, addr = self._buffer.popleft()
             self._buffer_size -= len(data) + 8
             try:
-                if self._extra["peername"]:
+                if self._extra["peername"] is not None:
                     self._sock.send(data)
                 else:
                     self._sock.sendto(data, addr)

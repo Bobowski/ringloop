@@ -792,4 +792,7 @@ def test_python_m_ringloop_says_what_this_system_gets():
                           env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     assert proc.returncode == 0, proc.stderr
     assert ringloop.__version__ in proc.stdout and "a new loop uses: " in proc.stdout
-    assert ("io_uring: available" in proc.stdout) or ("failed with" in proc.stdout)
+    if os.environ.get("RINGLOOP_BACKEND") == "epoll":
+        assert "io_uring: skipped (RINGLOOP_BACKEND=epoll)" in proc.stdout
+    else:
+        assert ("io_uring: available" in proc.stdout) or ("failed with" in proc.stdout)

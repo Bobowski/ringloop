@@ -443,7 +443,7 @@ static inline struct ll_sqe *ll_prep_send(ll_ring *r, int fd, const char *p, siz
     /* len is 32 bits: a huge buffer goes out in pieces (the completion handler sends the rest). */
     s->opcode = LL_OP_SEND; s->fd = fd; s->addr = (uint64_t)(uintptr_t)p;
     s->len = n > 0x40000000u ? 0x40000000u : (unsigned)n;
-    s->op_flags = MSG_NOSIGNAL; s->user_data = ud;
+    s->op_flags = MSG_NOSIGNAL | MSG_WAITALL; s->user_data = ud;
     return s;
 }
 /* One connection per request, not multishot. A multishot accept keeps its

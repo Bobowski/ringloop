@@ -59,7 +59,10 @@ SAME_SIZE(ll_buf_reg, io_uring_buf_reg);
 SAME_FIELD(ll_buf_reg, ring_addr, io_uring_buf_reg, ring_addr);
 SAME_FIELD(ll_buf_reg, ring_entries, io_uring_buf_reg, ring_entries);
 SAME_FIELD(ll_buf_reg, bgid, io_uring_buf_reg, bgid);
-SAME_FIELD(ll_buf_reg, resv, io_uring_buf_reg, resv);
+SAME_FIELD(ll_buf_reg, flags, io_uring_buf_reg, flags);
+_Static_assert(offsetof(struct ll_buf_reg, resv) == 16 &&
+               sizeof(((struct ll_buf_reg *)0)->resv) == 24,
+               "ll_buf_reg trailing reserved bytes");
 
 SAME_SIZE(ll_getevents_arg, io_uring_getevents_arg);
 SAME_FIELD(ll_getevents_arg, ts, io_uring_getevents_arg, ts);

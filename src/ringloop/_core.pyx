@@ -1550,28 +1550,39 @@ cdef class Transport:
                 if self.proto_paused and not self.lost_scheduled:
                     self._resume_later()
             return
-        if self._buffered() > self.high and not self.send_inflight and not self.pollout:
+        cdef Py_ssize_t buffered = self._buffered()
+        if buffered > self.high:
             # More than the high-water mark is waiting for the end of the
             # turn: try the socket now, as a plain send, before queuing on
             # core.dirty or pausing the protocol for no reason.
-            n = c_send(self.fd, self.cur.p + self.cur.off,
-                       self.cur.len - self.cur.off, MSG_NOSIGNAL | MSG_DONTWAIT)
-            if n > 0:
-                self.cur.off += n
-                if self.cur.off == self.cur.len:
-                    self.core._give(&self.cur)
-            elif n < 0 and errno != EAGAIN and errno != EINTR:
+            if not self.send_inflight and not self.pollout:
+                n = c_send(self.fd, self.cur.p + self.cur.off,
+                           self.cur.len - self.cur.off, MSG_NOSIGNAL | MSG_DONTWAIT)
+                if n > 0:
+                    self.cur.off += n
+                    if self.cur.off == self.cur.len:
+                        self.core._give(&self.cur)
+                    buffered = self._buffered()
+                    if self.proto_paused and buffered <= self.low and not self.lost_scheduled:
+                        self._resume_later()
+                elif n < 0 and errno != EAGAIN and errno != EINTR:
+                    self._sync_buffered()
+                    self._fatal_error(os_error(errno), "Fatal write error on socket transport")
+                    return
+            if buffered > self.high:
                 self._sync_buffered()
-                self._fatal_error(os_error(errno), "Fatal write error on socket transport")
+                if self.cur.len > self.cur.off and not self.dirty and (self.core.uring or not self.pollout):
+                    self.dirty = True
+                    self.core.dirty.append(self)
+                self._maybe_pause_protocol()
                 return
         self._sync_buffered()
         if self.cur.len > self.cur.off:
             if not self.dirty and (self.core.uring or not self.pollout):
                 self.dirty = True
                 self.core.dirty.append(self)
-            self._maybe_pause_protocol()
         else:
-            if self._buffered() == 0:
+            if buffered == 0:
                 if self.closing:
                     self._schedule_lost(None)
                     if not self.core.uring and self.in_epoll:
@@ -1709,14 +1720,8 @@ cdef class Transport:
             proto_before = self.protocol
             try:
                 buf = self.p_get_buffer(-1)
-            except (SystemExit, KeyboardInterrupt):
-                raise
-            except BaseException as exc:
-                self._fatal_error(exc, "Fatal error: protocol.get_buffer() call failed.")
-                return total
-            if self.closing or self.closed or not self.reading or self.protocol is not proto_before:
-                return total
-            try:
+                if self.closing or self.closed or not self.reading or self.protocol is not proto_before:
+                    return total
                 PyObject_GetBuffer(buf, &view, PyBUF_WRITABLE)
             except (SystemExit, KeyboardInterrupt):
                 raise

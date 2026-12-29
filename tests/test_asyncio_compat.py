@@ -640,7 +640,7 @@ def test_many_loops_fit_in_the_default_memlock_limit(backend):
     soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
     if soft != resource.RLIM_INFINITY and soft < 8 * 1024 * 1024:
         pytest.skip("RLIMIT_MEMLOCK is below the usual 8 MiB")
-    loops = [ringloop.new_event_loop() for _ in range(40)]
+    loops = [ringloop.new_event_loop(backend="uring") for _ in range(40)]
     try:
         assert [loop.backend for loop in loops] == ["uring"] * 40
     finally:

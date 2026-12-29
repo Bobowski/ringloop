@@ -239,7 +239,12 @@ def test_c7_remove_reader_on_closed_fd_does_not_raise_ebadf(backend):
     run(main(), backend)
 
 
-def test_c8_partial_send_calls_resume_writing_at_low_water(backend):
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
+def test_c8_partial_send_calls_resume_writing_at_low_water():
+    # epoll only. An io_uring send carries MSG_WAITALL: the kernel reports it
+    # when all of it has left, so there the buffer goes from "all" to nothing.
+    backend = "epoll"
+
     async def main():
         loop = asyncio.get_running_loop()
         cli, peer = _tcp_pair_small_buf(4096)
@@ -1090,15 +1095,15 @@ def test_ssl_is_closing_reflects_raw_reset_and_sendfile_fails(backend, tls, tmp_
         peer_sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         peer_transport.abort()
         await asyncio.sleep(0.05)
-        # First write triggers synchronous EPIPE/ECONNRESET on the raw transport.
+        # First write > high triggers synchronous EPIPE/ECONNRESET on the raw transport.
         for _ in range(3):
-            transport.write(b"x")
+            transport.write(b"x" * 70_000)
             if transport.is_closing():
                 break
         assert transport.is_closing() is True
         assert not proto.lost.done()
         with open(path, "rb") as f:
-            with pytest.raises(ConnectionError):
+            with pytest.raises(RuntimeError, match="Transport is closing"):
                 await loop.sendfile(transport, f)
         await asyncio.wait_for(proto.lost, 5)
         server.close()
@@ -1228,7 +1233,7 @@ def test_tls_shutdown_with_eof_pending_does_not_hang(backend, tls):
             def run_client():
                 nonlocal client_ssl
                 client_ssl = client_ctx.wrap_socket(theirs, server_hostname="localhost")
-                theirs.shutdown(socket.SHUT_WR)
+                client_ssl.shutdown(socket.SHUT_WR)
                 return client_ssl.recv(1024)
 
             reader = loop.run_in_executor(None, run_client)
@@ -1267,7 +1272,7 @@ def test_write_pipe_typed_multidim_0d_memoryview_and_bytearray_pause(backend):
         big = array.array("I", range(32768))
         expected = big.tobytes()
         wt, _ = await loop.connect_write_pipe(Recorder, wf)
-        reader_task = loop.run_in_executor(None, rf.read, len(expected))
+        reader_task = loop.run_in_executor(None, rf.read)
         wt.write(memoryview(big))
         wt.write_eof()
         got = await asyncio.wait_for(reader_task, 10)
@@ -1279,7 +1284,7 @@ def test_write_pipe_typed_multidim_0d_memoryview_and_bytearray_pause(backend):
         rf2 = os.fdopen(rfd2, "rb", buffering=0)
         wf2 = os.fdopen(wfd2, "wb", buffering=0)
         wt2, _ = await loop.connect_write_pipe(Recorder, wf2)
-        mv2d = memoryview(array.array("I", [1, 2, 3, 4])).cast("I", (2, 2))
+        mv2d = memoryview(array.array("I", [1, 2, 3, 4])).cast("B").cast("I", (2, 2))
         wt2.write(mv2d)
         wt2.write(memoryview(b"x").cast("B", ()))
         wt2.write_eof()
@@ -1370,8 +1375,9 @@ def test_already_entered_context_does_not_crash_non_debug_loop(backend):
     import contextvars
 
     loop = ringloop.new_event_loop(backend=backend)
-    errors = []
-    loop.set_exception_handler(lambda _, ctx: errors.append(ctx["exception"]))
+    default_errors = []
+    loop.set_exception_handler(lambda _, ctx: None)
+    loop.default_exception_handler = lambda ctx: default_errors.append(ctx)
     ctx = contextvars.Context()
     ran = []
 
@@ -1383,7 +1389,7 @@ def test_already_entered_context_does_not_crash_non_debug_loop(backend):
     try:
         ctx.run(body)
         assert ran == ["after"]
-        assert any(isinstance(e, RuntimeError) for e in errors)
+        assert any(isinstance(c.get("exception"), RuntimeError) for c in default_errors)
     finally:
         loop.close()
 
@@ -1397,20 +1403,68 @@ def test_tls_reentrant_close_on_pause_writing_and_start_tls_cancel_closing_raw(b
         errors = []
         loop.set_exception_handler(lambda _, ctx: errors.append(ctx.get("exception")))
 
+        class OwnOutEngine:
+            def __init__(self, incoming, outgoing):
+                self._incoming = incoming
+                self._outgoing = outgoing
+                self._sent = False
+
+            def do_handshake(self):
+                pass
+
+            def getpeercert(self):
+                return None
+
+            cipher = compression = getpeercert
+
+            def pending(self):
+                return 0
+
+            def read(self, size, buffer=None):
+                if not self._sent and self._incoming.pending:
+                    self._incoming.read()
+                    self._sent = True
+                    self._outgoing.write(b"x" * (2 * 1024 * 1024))
+                    out = b"trigger"
+                    if buffer is None:
+                        return out
+                    buffer[:len(out)] = out
+                    return len(out)
+                raise ssl.SSLWantReadError
+
+            def write(self, data):
+                self._outgoing.write(data)
+                return len(data)
+
+            def unwrap(self):
+                return b""
+
+        class OwnOutCtx(ssl.SSLContext):
+            def wrap_bio(self, incoming, outgoing, **kwargs):
+                return OwnOutEngine(incoming, outgoing)
+
         class CloseOnPause(Recorder):
             def pause_writing(self):
                 super().pause_writing()
                 self.transport.close()
 
-        server, port = await serve(Recorder, ssl=server_ctx)
+            def data_received(self, data):
+                super().data_received(data)
+                # self._outgoing already holds 64 bytes written by OwnOutEngine.read(),
+                # so write() takes _flush_own() -> pause_writing() -> close().
+                self.transport.write(b"hello")
+
+        cli_o, peer_o = _tcp_pair_small_buf(4096)
         t_cli, p_cli = await loop.create_connection(
-            CloseOnPause, HOST, port, ssl=client_ctx, server_hostname="localhost"
+            CloseOnPause, sock=cli_o, ssl=OwnOutCtx(ssl.PROTOCOL_TLS_CLIENT),
+            server_hostname="localhost", ssl_shutdown_timeout=0.2,
         )
         t_cli.set_write_buffer_limits(high=16, low=8)
-        t_cli._outgoing.write(b"x" * 64)
-        t_cli.write(b"hello")
+        peer_o.send(b"go")
         await asyncio.wait_for(p_cli.lost, 5)
+        assert "pause" in p_cli.events
         assert not any(isinstance(e, ssl.SSLError) for e in errors)
+        peer_o.close()
 
         # Case 2: cancelling start_tls() while raw transport is gracefully closing still aborts & cancels timer.
         cli, peer = _tcp_pair_small_buf(4096)
@@ -1425,8 +1479,6 @@ def test_tls_reentrant_close_on_pause_writing_and_start_tls_cancel_closing_raw(b
             await task
         await asyncio.wait_for(proto.lost, 5)
         peer.close()
-        server.close()
-        await server.wait_closed()
 
     run(main(), backend)
 
@@ -1473,7 +1525,10 @@ def test_base_protocol_accepted_and_recv_into_protocol_reentrant_close(backend, 
 
         cli, peer = _tcp_pair_small_buf(8192)
         bt, bp = await loop.create_connection(CloseInGetBuffer, sock=cli)
-        peer.sendall(b"X" * 100_000)
+        try:
+            await loop.sock_sendall(peer, b"X" * 100_000)
+        except ConnectionError:
+            pass
         lost = await asyncio.wait_for(bp.lost, 5)
         assert lost is None
         assert errors == []
