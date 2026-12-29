@@ -46,7 +46,7 @@ from libc.errno cimport (
 )
 from libc.stdint cimport int64_t, uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport calloc, free, malloc, realloc
-from libc.string cimport memcmp, memcpy, memmove, memset, strerror
+from libc.string cimport memchr, memcmp, memcpy, memmove, memset, strerror
 from posix.types cimport off_t
 from posix.unistd cimport getpid
 
@@ -94,6 +94,12 @@ cdef extern from "Python.h":
     object PyObject_Call(object func, object args, void *kwargs)
     Py_ssize_t PyTuple_GET_SIZE(object t)
     PyObject *PyTuple_GET_ITEM(object t, Py_ssize_t i)
+    bint PyUnicode_CheckExact(object o)
+    bint PyUnicode_IS_ASCII(object o)
+    const char *PyUnicode_AsUTF8AndSize(object o, Py_ssize_t *size)
+    int PyUnicode_Compare(object left, object right)
+    bint PyLong_CheckExact(object o)
+    long PyLong_AsLongAndOverflow(object o, int *overflow)
     object PyMemoryView_FromMemory(char *mem, Py_ssize_t size, int flags)
     enum: PY_SSIZE_T_MAX
 
@@ -642,7 +648,7 @@ cdef class Transport:
             buf_upd = protocol.buffer_updated
         else:
             is_buf = False
-            data_recv = protocol.data_received
+            data_recv = getattr(protocol, "data_received", None)
         with cython.critical_section(self):  # get_protocol() may run on another thread
             old = self.protocol
             self.protocol = protocol
@@ -947,8 +953,10 @@ cdef class Transport:
                         # to another protocol: the rest of the chunk is its input.
                         if self.tls_proto is not None:
                             self.tls_proto._feed(p, n)
-                        else:
+                        elif self.p_data_received is not None:
                             self.p_data_received(PyBytes_FromStringAndSize(p, n))
+                        else:
+                            self.protocol.data_received(PyBytes_FromStringAndSize(p, n))
                         break
                     proto_before = self.protocol
                     buf = self.p_get_buffer(-1)
@@ -986,8 +994,10 @@ cdef class Transport:
                         if not self.closing:
                             self._stash(p, n)
                         break
-            else:
+            elif self.p_data_received is not None:
                 self.p_data_received(PyBytes_FromStringAndSize(p, n))
+            else:
+                self.protocol.data_received(PyBytes_FromStringAndSize(p, n))
         except (SystemExit, KeyboardInterrupt):
             raise
         except BaseException as exc:
@@ -1178,20 +1188,24 @@ cdef class Transport:
             PyBuffer_Release(&view)
         return 0
 
-    cdef bint _append_bytes(self, PyObject **items, Py_ssize_t count) except -1:
-        """Copy `count` pieces that are all exactly `bytes`; False, and nothing
-        done, if one is not."""
+    cdef inline Py_ssize_t _bytes_total(self, PyObject **items, Py_ssize_t count) except -2:
+        """Total byte length if all `count` items are exact `bytes`, else -1."""
         cdef Py_ssize_t i, n, total = 0
-        cdef char *q
         for i in range(count):
             if not is_bytes(items[i]):
-                return False
+                return -1
             n = bytes_size(items[i])
             if n > PY_SSIZE_T_MAX - total:
                 raise MemoryError()
             total += n
+        return total
+
+    cdef inline void _copy_bytes(self, PyObject **items, Py_ssize_t count, Py_ssize_t total) except *:
+        """Copy `count` pre-validated exact `bytes` pieces totaling `total` bytes."""
+        cdef Py_ssize_t i, n
+        cdef char *q
         if total == 0:
-            return True
+            return
         if self.cur.p == NULL:
             self.core._take(&self.cur)
         if total > self.cur.cap - self.cur.len:
@@ -1202,7 +1216,6 @@ cdef class Transport:
             memcpy(q, bytes_data(items[i]), n)
             q += n
         self.cur.len += total
-        return True
 
     cdef int _direct_send_bytes_io(self, PyObject **items, Py_ssize_t count) except -1:
         """Zero-copy scatter-gather sendmsg() for up to 15 bytes pieces."""
@@ -1435,9 +1448,9 @@ cdef class Transport:
 
     def writelines(self, list_of_data):
         cdef object data
-        cdef Py_ssize_t mark_buffered, count, i, n, total, cur_avail
+        cdef Py_ssize_t mark_buffered, count, i, total, cur_avail
         cdef unsigned long gen
-        cdef bint complete = False, all_bytes
+        cdef bint complete = False
         cdef PyObject **items
         cdef PyObject *refs[15]
         cdef Py_ssize_t ref_n = 0
@@ -1452,56 +1465,34 @@ cdef class Transport:
         if type(list_of_data) is tuple:
             count = PyTuple_GET_SIZE(list_of_data)
             items = (<PyTupleObject *>list_of_data).ob_item
-            if 0 < count <= 15:
-                all_bytes = True
-                total = 0
-                for i in range(count):
-                    if not is_bytes(items[i]):
-                        all_bytes = False
-                        break
-                    n = bytes_size(items[i])
-                    if n > PY_SSIZE_T_MAX - total:
-                        raise MemoryError()
-                    total += n
-                if all_bytes:
-                    cur_avail = self.cur.len - self.cur.off
-                    if total > 0 and self._should_direct_send(cur_avail, total):
-                        self._direct_send_bytes_io(items, count)
-                        self._direct_send_finish()
-                        return
-                    if total == 0:
-                        return
-                    complete = self._append_bytes(items, count)
-            else:
-                complete = self._append_bytes(items, count)
+            total = self._bytes_total(items, count)
+            if total >= 0:
+                if total == 0:
+                    return
+                cur_avail = self.cur.len - self.cur.off
+                if count <= 15 and self._should_direct_send(cur_avail, total):
+                    self._direct_send_bytes_io(items, count)
+                    self._direct_send_finish()
+                    return
+                self._copy_bytes(items, count, total)
+                complete = True
         elif type(list_of_data) is list:
             with cython.critical_section(list_of_data):
                 count = PyList_GET_SIZE(list_of_data)
                 items = (<PyListObject *>list_of_data).ob_item
-                if 0 < count <= 15:
-                    all_bytes = True
-                    total = 0
-                    for i in range(count):
-                        if not is_bytes(items[i]):
-                            all_bytes = False
-                            break
-                        n = bytes_size(items[i])
-                        if n > PY_SSIZE_T_MAX - total:
-                            raise MemoryError()
-                        total += n
-                    if all_bytes:
-                        cur_avail = self.cur.len - self.cur.off
-                        if total > 0 and self._should_direct_send(cur_avail, total):
-                            for i in range(count):
-                                refs[i] = items[i]
-                                Py_XINCREF(refs[i])
-                            ref_n = count
-                        elif total == 0:
-                            return
-                        else:
-                            complete = self._append_bytes(items, count)
-                else:
-                    complete = self._append_bytes(items, count)
+                total = self._bytes_total(items, count)
+                if total >= 0:
+                    if total == 0:
+                        return
+                    cur_avail = self.cur.len - self.cur.off
+                    if count <= 15 and self._should_direct_send(cur_avail, total):
+                        for i in range(count):
+                            refs[i] = items[i]
+                            Py_XINCREF(refs[i])
+                        ref_n = count
+                    else:
+                        self._copy_bytes(items, count, total)
+                        complete = True
             if ref_n > 0:
                 try:
                     self._direct_send_bytes_io(refs, ref_n)
@@ -1513,8 +1504,6 @@ cdef class Transport:
         if complete:
             self._after_write()
             return
-        if self.cur.p == NULL:
-            self.core._take(&self.cur)
         mark_buffered = self.cur.len - self.cur.off
         # try/finally with a flag, not try/except: Cython's except saves and
         # restores the exception state on every call, which showed up as
@@ -1561,28 +1550,38 @@ cdef class Transport:
                 if self.proto_paused and not self.lost_scheduled:
                     self._resume_later()
             return
-        self._sync_buffered()
-        if not self.dirty and (self.core.uring or not self.pollout):
-            self.dirty = True
-            self.core.dirty.append(self)
-        if self._buffered() > self.high:
+        if self._buffered() > self.high and not self.send_inflight and not self.pollout:
             # More than the high-water mark is waiting for the end of the
-            # turn: try the socket now, as a plain send, before pausing the
-            # protocol for no reason.
-            if not self.send_inflight and not self.pollout:
-                n = c_send(self.fd, self.cur.p + self.cur.off,
-                           self.cur.len - self.cur.off, MSG_NOSIGNAL | MSG_DONTWAIT)
-                if n > 0:
-                    self.cur.off += n
-                    if self.cur.off == self.cur.len:
-                        self.core._give(&self.cur)
-                    self._sync_buffered()
-                    if self.proto_paused:
-                        self._resume_later()
-                elif n < 0 and errno != EAGAIN and errno != EINTR:
-                    self._fatal_error(os_error(errno), "Fatal write error on socket transport")
-                    return
+            # turn: try the socket now, as a plain send, before queuing on
+            # core.dirty or pausing the protocol for no reason.
+            n = c_send(self.fd, self.cur.p + self.cur.off,
+                       self.cur.len - self.cur.off, MSG_NOSIGNAL | MSG_DONTWAIT)
+            if n > 0:
+                self.cur.off += n
+                if self.cur.off == self.cur.len:
+                    self.core._give(&self.cur)
+            elif n < 0 and errno != EAGAIN and errno != EINTR:
+                self._sync_buffered()
+                self._fatal_error(os_error(errno), "Fatal write error on socket transport")
+                return
+        self._sync_buffered()
+        if self.cur.len > self.cur.off:
+            if not self.dirty and (self.core.uring or not self.pollout):
+                self.dirty = True
+                self.core.dirty.append(self)
             self._maybe_pause_protocol()
+        else:
+            if self._buffered() == 0:
+                if self.closing:
+                    self._schedule_lost(None)
+                    if not self.core.uring and self.in_epoll:
+                        self._epoll_update()
+                elif self.eof_out_pending:
+                    self.eof_out_pending = False
+                    self.eof_out = True
+                    c_shutdown(self.fd, SHUT_WR)
+            if self.proto_paused and not self.lost_scheduled:
+                self._resume_later()
 
     cdef _maybe_pause_protocol(self):
         if self._buffered() <= self.high or self.proto_paused:
@@ -1710,11 +1709,22 @@ cdef class Transport:
             proto_before = self.protocol
             try:
                 buf = self.p_get_buffer(-1)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                self._fatal_error(exc, "Fatal error: protocol.get_buffer() call failed.")
+                return total
+            if self.closing or self.closed or not self.reading or self.protocol is not proto_before:
+                return total
+            try:
                 PyObject_GetBuffer(buf, &view, PyBUF_WRITABLE)
             except (SystemExit, KeyboardInterrupt):
                 raise
             except BaseException as exc:
                 self._fatal_error(exc, "Fatal error: protocol.get_buffer() call failed.")
+                return total
+            if self.closing or self.closed or not self.reading or self.protocol is not proto_before:
+                PyBuffer_Release(&view)
                 return total
             size = view.len
             if size == 0:
@@ -1723,9 +1733,6 @@ cdef class Transport:
                     RuntimeError("get_buffer() returned an empty buffer"),
                     "Fatal error: protocol.get_buffer() call failed.",
                 )
-                return total
-            if self.closing or self.closed or not self.reading or self.protocol is not proto_before:
-                PyBuffer_Release(&view)
                 return total
             if size < DIRECT_READ_MIN:
                 PyBuffer_Release(&view)
@@ -2097,6 +2104,11 @@ cdef class Transport:
                     if still_owner:
                         epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
             ll_store_int_relaxed(&self.closed, 1)
+            if core.closed:
+                out_free(&self.cur)
+            else:
+                core._give(&self.cur)
+            self._sync_buffered()
             self.sendfile_active = False
             if self.eof_again is not None:
                 (<Handle>self.eof_again).cancel()
@@ -2377,17 +2389,23 @@ cdef class Listener:
             self.paused = True
             self.core.loop.call_exception_handler({
                 "message": "could not start accepting again", "exception": exc, "socket": self.sock})
-            self.core.loop.call_later(1.0, self._rearm)
+            self.core.loop.call_later(1.0, self._rearm, context=self.ctx)
 
     cdef _accept_error(self, int err):
         cdef Core core = self.core
         if err in (EAGAIN, EINTR, ECONNABORTED, ECANCELED):
             return
-        core.loop.call_exception_handler({
-            "message": "socket.accept() out of system resource" if err in (EMFILE, ENFILE, ENOBUFS, ENOMEM) else "socket.accept() failed",
-            "exception": os_error(err),
-            "socket": self.sock,
-        })
+        if self.ctx is not None:
+            PyContext_Enter(self.ctx)
+        try:
+            core.loop.call_exception_handler({
+                "message": "socket.accept() out of system resource" if err in (EMFILE, ENFILE, ENOBUFS, ENOMEM) else "socket.accept() failed",
+                "exception": os_error(err),
+                "socket": self.sock,
+            })
+        finally:
+            if self.ctx is not None:
+                PyContext_Exit(self.ctx)
         if err in (EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP):
             # Fatal descriptor error: stop accepting permanently to prevent
             # a 100% CPU busy loop.
@@ -2403,7 +2421,7 @@ cdef class Listener:
             if not core.uring and self.armed and core.epfd >= 0:
                 epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
                 self.armed = False
-            core.loop.call_later(1.0, self._rearm)
+            core.loop.call_later(1.0, self._rearm, context=self.ctx)
 
     cdef _on_accept_cqe(self, int res, unsigned flags):
         cdef bint more = (flags & LL_CQE_F_MORE) != 0
@@ -2531,6 +2549,19 @@ cdef int numeric_host(object host, int family, void *binary) except -1:
     """The family of a numeric address and the address itself (up to 16
     bytes), or 0: it is a name, or has a scope ("%"), or is no address."""
     cdef bytes text
+    cdef const char *s
+    cdef Py_ssize_t slen = 0
+    if PyUnicode_CheckExact(host):
+        if not PyUnicode_IS_ASCII(host):
+            return 0
+        s = PyUnicode_AsUTF8AndSize(host, &slen)
+        if s == NULL or slen == 0 or slen >= INET6_ADDRSTRLEN or memchr(s, 0, <size_t>slen) != NULL:
+            return 0
+        if (family == AF_UNSPEC or family == AF_INET) and inet_pton(AF_INET, s, binary) == 1:
+            return AF_INET
+        if (family == AF_UNSPEC or family == AF_INET6) and inet_pton(AF_INET6, s, binary) == 1:
+            return AF_INET6
+        return 0
     try:
         text = host.encode()
     except (AttributeError, UnicodeError):
@@ -2542,6 +2573,38 @@ cdef int numeric_host(object host, int family, void *binary) except -1:
     if (family == AF_UNSPEC or family == AF_INET6) and inet_pton(AF_INET6, text, binary) == 1:
         return AF_INET6
     return 0
+
+
+cdef inline bint _same_addr(object a, object b) noexcept:
+    """Exact-type tuple equality against a previously validated address tuple
+    (no Python __eq__, no float/bool coercion)."""
+    cdef Py_ssize_t n, i
+    cdef object a0, b0, ai, bi
+    cdef long va, vb
+    cdef int ov, ov2
+    if b is None or type(a) is not tuple:
+        return False
+    n = PyTuple_GET_SIZE(a)
+    if n != PyTuple_GET_SIZE(b) or n < 2:
+        return False
+    a0 = <object>PyTuple_GET_ITEM(a, 0)
+    b0 = <object>PyTuple_GET_ITEM(b, 0)
+    if not PyUnicode_CheckExact(a0) or not PyUnicode_CheckExact(b0):
+        return False
+    if PyUnicode_Compare(a0, b0) != 0:
+        return False
+    for i in range(1, n):
+        ai = <object>PyTuple_GET_ITEM(a, i)
+        bi = <object>PyTuple_GET_ITEM(b, i)
+        if not PyLong_CheckExact(ai) or not PyLong_CheckExact(bi):
+            return False
+        ov = 0
+        ov2 = 0
+        va = PyLong_AsLongAndOverflow(ai, &ov)
+        vb = PyLong_AsLongAndOverflow(bi, &ov2)
+        if ov != 0 or ov2 != 0 or va != vb:
+            return False
+    return True
 
 
 def numeric_addrinfo(host, port, family, type, proto):
@@ -2620,9 +2683,12 @@ cdef class DatagramIO:
         """`(data, address)`, or None if there is nothing to read."""
         cdef sockaddr_in6 raw
         cdef socklen_t raw_len = sizeof(raw)
-        cdef char *buf = self.core._scratch()
+        cdef char *buf
         cdef ssize_t n
         cdef int family
+        if not owned(self.core):
+            return self.core._claimed_call(DatagramIO.recvfrom, (self,))
+        buf = self.core._scratch()
         memset(&raw, 0, sizeof(raw))
         n = c_recvfrom(self.fd, buf, SCRATCH_SIZE, MSG_DONTWAIT, <sockaddr *>&raw, &raw_len)
         if n < 0:
@@ -2661,10 +2727,10 @@ cdef class DatagramIO:
         else:
             if addr is None:
                 return False
-            if addr is self.from_addr:  # an answer
+            if addr is self.from_addr or _same_addr(addr, self.from_addr):  # an answer
                 raw = &self.from_raw
                 raw_len = self.from_len
-            elif addr is self.to_addr or self._parse(addr):
+            elif addr is self.to_addr or _same_addr(addr, self.to_addr) or self._parse(addr):
                 raw_len = self.to_len
             else:
                 return False
@@ -2684,20 +2750,38 @@ cdef class DatagramIO:
         cdef sockaddr_in *a4 = <sockaddr_in *><void *>&raw
         cdef bint six = self.family == AF_INET6
         cdef object item
-        if type(addr) is not tuple or len(addr) != (4 if six else 2):
+        cdef long port, flow = 0, scope = 0
+        cdef int ov = 0
+        if type(addr) is not tuple or PyTuple_GET_SIZE(addr) != (4 if six else 2):
             return False
-        for item in addr[1:]:
-            if type(item) is not int or not 0 <= item <= 65535:
+        item = <object>PyTuple_GET_ITEM(addr, 1)
+        if not PyLong_CheckExact(item):
+            return False
+        port = PyLong_AsLongAndOverflow(item, &ov)
+        if ov != 0 or not 0 <= port <= 65535:
+            return False
+        if six:
+            item = <object>PyTuple_GET_ITEM(addr, 2)
+            if not PyLong_CheckExact(item):
+                return False
+            flow = PyLong_AsLongAndOverflow(item, &ov)
+            if ov != 0 or not 0 <= flow <= 65535:
+                return False
+            item = <object>PyTuple_GET_ITEM(addr, 3)
+            if not PyLong_CheckExact(item):
+                return False
+            scope = PyLong_AsLongAndOverflow(item, &ov)
+            if ov != 0 or not 0 <= scope <= 65535:
                 return False
         memset(&raw, 0, sizeof(raw))
-        if not numeric_host(addr[0], self.family, &raw.sin6_addr if six else <void *>&a4.sin_addr):
+        if not numeric_host(<object>PyTuple_GET_ITEM(addr, 0), self.family, &raw.sin6_addr if six else <void *>&a4.sin_addr):
             return False
         # The port is in the same place in both.
         (<sockaddr *><void *>&raw).sa_family = self.family
-        raw.sin6_port = htons(addr[1])
+        raw.sin6_port = htons(<unsigned short>port)
         if six:
-            raw.sin6_flowinfo = htonl(addr[2])
-            raw.sin6_scope_id = addr[3]
+            raw.sin6_flowinfo = htonl(<uint32_t>flow)
+            raw.sin6_scope_id = <uint32_t>scope
         self.to_raw = raw
         self.to_len = sizeof(raw) if six else sizeof(sockaddr_in)
         self.to_addr = addr
@@ -2880,17 +2964,12 @@ cdef class Core:
         b.cap = 0
 
     cdef inline void _take(self, OutBuf *b) noexcept:
-        """Give an empty transport an output buffer (b.p is NULL)."""
+        """Give an empty transport a pooled output buffer if one is free
+        (otherwise leave b.p NULL so out_grow allocates the exact needed size)."""
         if self.pool_n > 0:
             self.pool_n -= 1
             b[0] = self.pool[self.pool_n]
             self.pool_bytes -= <size_t>b.cap
-        else:
-            # A real buffer even for an empty write, so out_append never
-            # copies to NULL. If this fails, out_append reports it.
-            b.p = <char *>malloc(OUT_MIN)
-            if b.p != NULL:
-                b.cap = OUT_MIN
 
     def __cinit__(self, backend=None):
         cdef epoll_event ev
@@ -3102,6 +3181,8 @@ cdef class Core:
             raise
         finally:
             self.moving = False
+        if self.closed:
+            return 0
         moved = list(self.live)
         for obj in moved:
             t = <Transport>obj if type(obj) is Transport else None
@@ -3655,10 +3736,16 @@ cdef class Core:
                 t._force_close(None if isinstance(exc, (SystemExit, KeyboardInterrupt)) else exc)
             if isinstance(exc, (SystemExit, KeyboardInterrupt)):
                 raise
-            self.loop.call_exception_handler({
-                "message": "Error on transport creation for incoming connection",
-                "exception": exc,
-            })
+            if l.ctx is not None:
+                PyContext_Enter(l.ctx)
+            try:
+                self.loop.call_exception_handler({
+                    "message": "Error on transport creation for incoming connection",
+                    "exception": exc,
+                })
+            finally:
+                if l.ctx is not None:
+                    PyContext_Exit(l.ctx)
 
     # -- the turn ------------------------------------------------------------
 
@@ -3697,12 +3784,14 @@ cdef class Core:
         cdef list paused = self.pending_pauses
         cdef Transport t
         cdef Py_ssize_t i, n = PyList_GET_SIZE(paused)
-        self.pending_pauses = []
-        for i in range(n):
-            t = <Transport>(<PyListObject *>paused).ob_item[i]
-            t.pause_queued = False
-            if not t.closed and not t.closing and not t.reading and t.recv_armed and not t.cancel_sent:
-                t._cancel_recv()
+        try:
+            for i in range(n):
+                t = <Transport>(<PyListObject *>paused).ob_item[i]
+                t.pause_queued = False
+                if not t.closed and not t.closing and not t.reading and t.recv_armed and not t.cancel_sent:
+                    t._cancel_recv()
+        finally:
+            paused.clear()
 
     cdef _poll(self, double timeout):
         """One I/O turn. timeout < 0 waits without limit, 0 does not wait."""
@@ -3777,6 +3866,7 @@ cdef class Core:
         cdef Transport t
         cdef Listener l
         cdef PyObject *ctx
+        cdef PyObject *prev
         cdef PyObject *entered = NULL   # context we are inside; we own a reference
         cdef bint debug = ll_load_int_relaxed(&(<LoopCore>self.loop)._debug_flag)
         cdef double t0 = 0.0, dt
@@ -3795,16 +3885,20 @@ cdef class Core:
                 op = <int>(ud & OP_MASK)
                 if op == OP_RECV or op == OP_SEND or op == OP_WRITABLE or op == OP_HUP or op == OP_READABLE:
                     t = <Transport><void *><uintptr_t>(ud & ~<uint64_t>OP_MASK)
-                    ctx = <PyObject *>t.ctx if t.ctx is not None else NULL
-                    if ctx != entered:
-                        if entered != NULL:
-                            context_exit(entered)
-                            Py_DECREF(<object>entered)
-                            entered = NULL
-                        if ctx != NULL:
-                            context_enter(ctx)
-                            Py_INCREF(<object>ctx)
-                            entered = ctx
+                    if op == OP_RECV or op == OP_READABLE or (op == OP_SEND and t.proto_paused):
+                        ctx = <PyObject *>t.ctx if t.ctx is not None else NULL
+                        if ctx != entered:
+                            if entered != NULL:
+                                prev = entered
+                                entered = NULL
+                                try:
+                                    context_exit(prev)
+                                finally:
+                                    Py_DECREF(<object>prev)
+                            if ctx != NULL:
+                                context_enter(ctx)
+                                Py_INCREF(<object>ctx)
+                                entered = ctx
                     if debug:
                         t0 = monotonic()
                     if op == OP_RECV:
@@ -3824,16 +3918,6 @@ cdef class Core:
                                 "Executing %r took %.3f seconds", t, dt)
                 elif op == OP_ACCEPT:
                     l = <Listener><void *><uintptr_t>(ud & ~<uint64_t>OP_MASK)
-                    ctx = <PyObject *>l.ctx if l.ctx is not None else NULL
-                    if ctx != entered:
-                        if entered != NULL:
-                            context_exit(entered)
-                            Py_DECREF(<object>entered)
-                            entered = NULL
-                        if ctx != NULL:
-                            context_enter(ctx)
-                            Py_INCREF(<object>ctx)
-                            entered = ctx
                     if debug:
                         t0 = monotonic()
                     l._on_accept_cqe(res, flags)
@@ -3863,9 +3947,12 @@ cdef class Core:
 
     cdef _after_hups(self):
         cdef list hups = self.hups
-        self.hups = []
-        for t in hups:
-            (<Transport>t)._after_hup()
+        cdef Py_ssize_t i, n = PyList_GET_SIZE(hups)
+        try:
+            for i in range(n):
+                (<Transport>(<PyListObject *>hups).ob_item[i])._after_hup()
+        finally:
+            hups.clear()
 
     cdef _epoll_turn(self, int64_t ns):
         """epoll_wait on the core's set: native sockets (epoll backend) run
@@ -3955,16 +4042,6 @@ cdef class Core:
                                     "Executing %r took %.3f seconds", t, dt)
                     else:
                         l = <Listener>obj
-                        ctx = <PyObject *>l.ctx if l.ctx is not None else NULL
-                        if ctx != entered:
-                            if entered != NULL:
-                                context_exit(entered)
-                                Py_DECREF(<object>entered)
-                                entered = NULL
-                            if ctx != NULL:
-                                context_enter(ctx)
-                                Py_INCREF(<object>ctx)
-                                entered = ctx
                         if debug:
                             t0 = monotonic()
                         l._on_epoll()
@@ -4680,6 +4757,8 @@ cdef class LoopCore:
         """Run until stop(). The caller has set the running loop."""
         cdef Core core = self._core
         cdef uint64_t me = ll_thread_id()
+        if core is None:
+            raise RuntimeError("Event loop is not initialized")
         if getpid() != core.pid:
             # A forked child shares the parent's ring and epoll set: their
             # completions and events would go to whichever process asks first.
@@ -4873,6 +4952,7 @@ cdef class LoopCore:
         self.batch = batch
         i = 0
         cdef PyObject *ctx
+        cdef PyObject *prev
         cdef PyObject *entered = NULL
         cdef object cb
         cdef tuple hargs
@@ -4903,16 +4983,18 @@ cdef class LoopCore:
                         cb = h.callback
                         hargs = h.args
                     ctx = <PyObject *>h.context if h.context is not None else NULL
-                    if ctx != entered:
-                        if entered != NULL:
-                            context_exit(entered)
-                            Py_DECREF(<object>entered)
-                            entered = NULL
-                        if ctx != NULL:
+                    if ctx != entered and entered != NULL:
+                        prev = entered
+                        entered = NULL
+                        try:
+                            context_exit(prev)
+                        finally:
+                            Py_DECREF(<object>prev)
+                    try:
+                        if entered == NULL and ctx != NULL:
                             context_enter(ctx)
                             Py_INCREF(<object>ctx)
                             entered = ctx
-                    try:
                         nargs = PyTuple_GET_SIZE(hargs)
                         if nargs == 1:
                             PyObject_CallOneArg(cb, <object>PyTuple_GET_ITEM(hargs, 0))
@@ -4926,9 +5008,12 @@ cdef class LoopCore:
                         # Exit the handle's context BEFORE call_exception_handler(),
                         # which enters handle.get_context() itself.
                         if entered != NULL:
-                            context_exit(entered)
-                            Py_DECREF(<object>entered)
+                            prev = entered
                             entered = NULL
+                            try:
+                                context_exit(prev)
+                            finally:
+                                Py_DECREF(<object>prev)
                         h._report_exception(exc, cb, hargs)
         except BaseException:
             # SystemExit / KeyboardInterrupt: keep what has not run, ahead of
@@ -4937,8 +5022,12 @@ cdef class LoopCore:
             raise
         finally:
             if entered != NULL:
-                context_exit(entered)
-                Py_DECREF(<object>entered)
+                prev = entered
+                entered = NULL
+                try:
+                    context_exit(prev)
+                finally:
+                    Py_DECREF(<object>prev)
             cb = None
             hargs = None
             h = None

@@ -1209,3 +1209,385 @@ def test_epoll_pwait2_env_opt_out_and_cli_skip_probe(backend):
         capture_output=True, text=True, timeout=30, env=env,
     )
     assert check.returncode == 0, check.stderr
+
+
+# -- Round 2 audit regressions -----------------------------------------------
+
+
+def test_tls_shutdown_with_eof_pending_does_not_hang(backend, tls):
+    server_ctx, client_ctx = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        ours, theirs = socket.socketpair()
+        ours.setblocking(False)
+        theirs.settimeout(5)
+        t_srv = None
+        client_ssl = None
+        try:
+            def run_client():
+                nonlocal client_ssl
+                client_ssl = client_ctx.wrap_socket(theirs, server_hostname="localhost")
+                theirs.shutdown(socket.SHUT_WR)
+                return client_ssl.recv(1024)
+
+            reader = loop.run_in_executor(None, run_client)
+            t_srv, p_srv = await loop.connect_accepted_socket(
+                Recorder, ours, ssl=server_ctx, ssl_shutdown_timeout=1.0
+            )
+            # Simulate TCP FIN arriving during _defer_read (or while _app_paused + _own_held):
+            # eof_received() sets _eof_pending=True and returns True so raw.resume_reading()
+            # is a no-op when close() runs before _after_handshake_resume.
+            t_srv.eof_received()
+            t_srv.close()
+            lost = await asyncio.wait_for(p_srv.lost, 0.5)
+            assert lost is None
+            await asyncio.wait_for(reader, 5)
+        finally:
+            if t_srv is not None:
+                t_srv.abort()
+            if client_ssl is not None:
+                client_ssl.close()
+            else:
+                theirs.close()
+
+    run(main(), backend)
+
+
+def test_write_pipe_typed_multidim_0d_memoryview_and_bytearray_pause(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        rfd, wfd = os.pipe()
+        rf = os.fdopen(rfd, "rb", buffering=0)
+        wf = os.fdopen(wfd, "wb", buffering=0)
+        errors = []
+        loop.set_exception_handler(lambda _, ctx: errors.append(ctx.get("exception")))
+
+        # Typed memoryview larger than pipe buffer (no silent byte loss).
+        big = array.array("I", range(32768))
+        expected = big.tobytes()
+        wt, _ = await loop.connect_write_pipe(Recorder, wf)
+        reader_task = loop.run_in_executor(None, rf.read, len(expected))
+        wt.write(memoryview(big))
+        wt.write_eof()
+        got = await asyncio.wait_for(reader_task, 10)
+        assert got == expected
+        rf.close()
+
+        # 2D and 0D memoryviews must not trigger spurious writer or TypeError.
+        rfd2, wfd2 = os.pipe()
+        rf2 = os.fdopen(rfd2, "rb", buffering=0)
+        wf2 = os.fdopen(wfd2, "wb", buffering=0)
+        wt2, _ = await loop.connect_write_pipe(Recorder, wf2)
+        mv2d = memoryview(array.array("I", [1, 2, 3, 4])).cast("I", (2, 2))
+        wt2.write(mv2d)
+        wt2.write(memoryview(b"x").cast("B", ()))
+        wt2.write_eof()
+        got2 = await asyncio.wait_for(loop.run_in_executor(None, rf2.read), 5)
+        assert got2 == mv2d.tobytes() + b"x"
+        rf2.close()
+
+        # bytearray resized inside pause_writing() must not raise BufferError.
+        rfd3, wfd3 = os.pipe()
+        rf3 = os.fdopen(rfd3, "rb", buffering=0)
+        wf3 = os.fdopen(wfd3, "wb", buffering=0)
+        ba = bytearray(b"B" * (512 * 1024))
+
+        class ClearingProto(Recorder):
+            def pause_writing(self):
+                super().pause_writing()
+                ba.clear()
+
+        wt3, p3 = await loop.connect_write_pipe(ClearingProto, wf3)
+        wt3.set_write_buffer_limits(high=1024, low=256)
+        wt3.write(ba)
+        assert "pause" in p3.events
+        assert errors == []
+        wt3.close()
+        rf3.close()
+
+    run(main(), backend)
+
+
+def test_datagram_typed_and_0d_memoryview_buffer_size(backend):
+    async def main():
+        loop = asyncio.get_running_loop()
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        a.setblocking(False)
+        b.setblocking(False)
+        try:
+            # Fill send buffer so _sendto() queues into _buffer.
+            try:
+                while True:
+                    a.send(b"f" * 4096)
+            except BlockingIOError:
+                pass
+            t, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, sock=a)
+            payload = array.array("I", range(100))
+            t.sendto(memoryview(payload))
+            assert t.get_write_buffer_size() == payload.buffer_info()[1] * payload.itemsize + 8
+            t.sendto(memoryview(b"z").cast("B", ()))
+            assert t.get_write_buffer_size() == payload.buffer_info()[1] * payload.itemsize + 8 + 1 + 8
+            t.abort()
+        finally:
+            b.close()
+
+    run(main(), backend)
+
+
+def test_process_transport_early_cancel_and_post_close_no_pipe_leak(backend):
+    import subprocess
+    import sys
+
+    # Case 1: task cancelled before _connect_pipes() runs closes raw pipes.
+    async def main():
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(
+            loop.subprocess_exec(asyncio.SubprocessProtocol, sys.executable, "-c", "import time; time.sleep(10)")
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run(main(), backend)
+
+    # Case 2: loop.close() before _connect_pipes() completes, then transport.close().
+    loop = ringloop.new_event_loop(backend=backend)
+    transport = ringloop.extras.ProcessTransport(
+        loop, asyncio.SubprocessProtocol(),
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        False, subprocess.PIPE, subprocess.PIPE, subprocess.PIPE, 0,
+    )
+    proc = transport._proc
+    loop.close()
+    transport.close()
+    assert proc.stdin.closed and proc.stdout.closed and proc.stderr.closed
+    assert transport._pidfd == -1
+    assert transport.get_returncode() is not None
+
+
+def test_already_entered_context_does_not_crash_non_debug_loop(backend):
+    import contextvars
+
+    loop = ringloop.new_event_loop(backend=backend)
+    errors = []
+    loop.set_exception_handler(lambda _, ctx: errors.append(ctx["exception"]))
+    ctx = contextvars.Context()
+    ran = []
+
+    def body():
+        loop.call_soon(lambda: ran.append("bad"), context=ctx)
+        loop.call_soon(lambda: ran.append("after"))
+        loop.run_until_complete(asyncio.sleep(0.01))
+
+    try:
+        ctx.run(body)
+        assert ran == ["after"]
+        assert any(isinstance(e, RuntimeError) for e in errors)
+    finally:
+        loop.close()
+
+
+def test_tls_reentrant_close_on_pause_writing_and_start_tls_cancel_closing_raw(backend, tls):
+    server_ctx, client_ctx = tls
+
+    # Case 1: pause_writing() calling tls.close() during _write() -> _flush_own().
+    async def main():
+        loop = asyncio.get_running_loop()
+        errors = []
+        loop.set_exception_handler(lambda _, ctx: errors.append(ctx.get("exception")))
+
+        class CloseOnPause(Recorder):
+            def pause_writing(self):
+                super().pause_writing()
+                self.transport.close()
+
+        server, port = await serve(Recorder, ssl=server_ctx)
+        t_cli, p_cli = await loop.create_connection(
+            CloseOnPause, HOST, port, ssl=client_ctx, server_hostname="localhost"
+        )
+        t_cli.set_write_buffer_limits(high=16, low=8)
+        t_cli._outgoing.write(b"x" * 64)
+        t_cli.write(b"hello")
+        await asyncio.wait_for(p_cli.lost, 5)
+        assert not any(isinstance(e, ssl.SSLError) for e in errors)
+
+        # Case 2: cancelling start_tls() while raw transport is gracefully closing still aborts & cancels timer.
+        cli, peer = _tcp_pair_small_buf(4096)
+        raw_t, proto = await loop.create_connection(Recorder, sock=cli)
+        raw_t.write(b"W" * (4 * 1024 * 1024))
+        raw_t.close()
+        assert raw_t.is_closing() is True
+        task = loop.create_task(loop.start_tls(raw_t, proto, client_ctx, server_hostname="localhost"))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(proto.lost, 5)
+        peer.close()
+        server.close()
+        await server.wait_closed()
+
+    run(main(), backend)
+
+
+def test_base_protocol_accepted_and_recv_into_protocol_reentrant_close(backend, tls):
+    server_ctx, client_ctx = tls
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        # Plain and TLS accept asyncio.BaseProtocol (no data_received).
+        server, port = await serve(asyncio.BaseProtocol)
+        t, _ = await loop.create_connection(asyncio.BaseProtocol, HOST, port)
+        t.close()
+        server.close()
+        await server.wait_closed()
+
+        tls_server, tls_port = await serve(asyncio.BaseProtocol, ssl=server_ctx)
+        tt, _ = await loop.create_connection(
+            asyncio.BaseProtocol, HOST, tls_port, ssl=client_ctx, server_hostname="localhost"
+        )
+        tt.close()
+        tls_server.close()
+        await tls_server.wait_closed()
+
+        # Re-entrant close returning empty buffer from get_buffer() does not report RuntimeError.
+        errors = []
+        loop.set_exception_handler(lambda _, ctx: errors.append(ctx.get("exception")))
+
+        class CloseInGetBuffer(asyncio.BufferedProtocol):
+            def connection_made(self, transport):
+                self.transport = transport
+                self.lost = loop.create_future()
+
+            def get_buffer(self, sizehint):
+                self.transport.close()
+                return b""
+
+            def buffer_updated(self, nbytes):
+                pass
+
+            def connection_lost(self, exc):
+                if not self.lost.done():
+                    self.lost.set_result(exc)
+
+        cli, peer = _tcp_pair_small_buf(8192)
+        bt, bp = await loop.create_connection(CloseInGetBuffer, sock=cli)
+        peer.sendall(b"X" * 100_000)
+        lost = await asyncio.wait_for(bp.lost, 5)
+        assert lost is None
+        assert errors == []
+        peer.close()
+
+    run(main(), backend)
+
+
+def test_bare_loopcore_run_turns_raises_and_datagram_io_rejects_float_port(backend):
+    from ringloop._core import DatagramIO, LoopCore
+
+    with pytest.raises(RuntimeError, match="not initialized"):
+        LoopCore()._run_turns()
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        a.bind((HOST, 0))
+        b.bind((HOST, 0))
+        a.setblocking(False)
+        port = b.getsockname()[1]
+        try:
+            io = DatagramIO(loop._core, a.fileno(), socket.AF_INET, False)
+            assert io.sendto(b"ok", (HOST, port)) is True
+            # Float port must NOT hit cached tuple via naive equality.
+            assert io.sendto(b"bad", (HOST, float(port))) is False
+            # Fresh exact-type tuple hits cache safely.
+            assert io.sendto(b"ok2", (str(HOST), int(port))) is True
+            b.settimeout(2)
+            assert b.recv(64) == b"ok"
+            assert b.recv(64) == b"ok2"
+        finally:
+            a.close()
+            b.close()
+
+    run(main(), backend)
+
+
+def test_tls_large_write_and_writelines_chunked_and_bytearray_safe(backend, tls):
+    server_ctx, client_ctx = tls
+    big = b"L" * (1024 * 1024)
+    hdr = b"HTTP/1.1 200 OK\r\n\r\n"
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        errors = []
+        loop.set_exception_handler(lambda _, ctx: errors.append(ctx.get("exception")))
+        received = bytearray()
+        done = loop.create_future()
+
+        class Collect(Recorder):
+            def data_received(self, data):
+                received.extend(data)
+                if len(received) >= len(hdr) + len(big) + 512 * 1024 and not done.done():
+                    done.set_result(None)
+
+        server, port = await serve(Collect, ssl=server_ctx)
+        ba = bytearray(b"B" * (512 * 1024))
+
+        class ClearOnPause(Recorder):
+            def pause_writing(self):
+                super().pause_writing()
+                ba.clear()
+
+        t_cli, p_cli = await loop.create_connection(
+            ClearOnPause, HOST, port, ssl=client_ctx, server_hostname="localhost"
+        )
+        t_cli.set_write_buffer_limits(high=4096, low=1024)
+        t_cli.writelines([hdr, big])
+        t_cli.write(ba)
+        await asyncio.wait_for(done, 10)
+        assert bytes(received) == hdr + big + b"B" * (512 * 1024)
+        assert errors == []
+        t_cli.close()
+        await asyncio.wait_for(p_cli.lost, 5)
+        server.close()
+        await server.wait_closed()
+
+    run(main(), backend)
+
+
+def test_sock_sendall_large_payload_single_registration(backend):
+    payload = b"M" * (2 * 1024 * 1024)
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        cli, peer = _tcp_pair_small_buf(4096)
+        add_calls = 0
+        orig_add = loop.add_writer
+
+        def counted_add(fd, cb, *args):
+            nonlocal add_calls
+            add_calls += 1
+            return orig_add(fd, cb, *args)
+
+        loop.add_writer = counted_add
+        try:
+            recv_task = loop.run_in_executor(None, lambda: _recv_exact(peer, len(payload)))
+            await asyncio.wait_for(loop.sock_sendall(cli, payload), 10)
+            assert await recv_task == payload
+            assert add_calls <= 1
+        finally:
+            loop.add_writer = orig_add
+            cli.close()
+            peer.close()
+
+    def _recv_exact(sock, n):
+        sock.settimeout(10)
+        out = bytearray()
+        while len(out) < n:
+            chunk = sock.recv(65536)
+            assert chunk
+            out.extend(chunk)
+        return bytes(out)
+
+    run(main(), backend)

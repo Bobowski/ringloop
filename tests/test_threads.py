@@ -733,3 +733,60 @@ def test_process_send_signal_from_another_thread_refused(backend):
         transport.close()
 
     run(main(), backend)
+
+
+def test_remove_signal_handler_from_wrong_thread_refused_and_no_spin(backend):
+    import signal
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        hits = []
+        loop.add_signal_handler(signal.SIGUSR1, hits.append, 1)
+        errors = []
+
+        def worker():
+            try:
+                loop.remove_signal_handler(signal.SIGUSR1)
+            except RuntimeError as exc:
+                errors.append(str(exc))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        while t.is_alive():
+            await asyncio.sleep(0.005)
+        assert len(errors) == 1 and "Non-thread-safe operation" in errors[0]
+        os.kill(os.getpid(), signal.SIGUSR1)
+        await asyncio.sleep(0.05)
+        assert hits == [1]
+        assert loop.remove_signal_handler(signal.SIGUSR1) is True
+
+    run(main(), backend)
+
+
+def test_datagram_io_recvfrom_from_wrong_thread_refused(backend):
+    from ringloop._core import DatagramIO
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind((HOST, 0))
+        sock.setblocking(False)
+        io = DatagramIO(loop._core, sock.fileno(), socket.AF_INET, False)
+        errors = []
+
+        def worker():
+            try:
+                io.recvfrom()
+            except RuntimeError as exc:
+                errors.append(str(exc))
+
+        try:
+            t = threading.Thread(target=worker)
+            t.start()
+            while t.is_alive():
+                await asyncio.sleep(0.005)
+            assert len(errors) == 1 and "Non-thread-safe operation" in errors[0]
+        finally:
+            sock.close()
+
+    run(main(), backend)

@@ -454,7 +454,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         if self.is_closed():
             return
         for sig in list(self._signal_handlers):
-            self.remove_signal_handler(sig)
+            try:
+                self.remove_signal_handler(sig)
+            except ValueError:
+                # Not the main thread (interpreter shutdown / cross-thread close).
+                self._signal_handlers.pop(sig, None)
         self._close_signal_socket()
         self._executor_shutdown_called = True
         executor, self._default_executor = self._default_executor, None
@@ -652,6 +656,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
     # -- signals -------------------------------------------------------------
 
     def add_signal_handler(self, sig, callback, *args):
+        if not self._core.on_owner_thread():
+            return self._core.run_owned(self.add_signal_handler, sig, callback, *args)
         if asyncio.iscoroutine(callback) or inspect.iscoroutinefunction(callback):
             raise TypeError("coroutines cannot be used with add_signal_handler()")
         self._check_signal(sig)
@@ -689,8 +695,10 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             raise
 
     def remove_signal_handler(self, sig):
+        if not self._core.on_owner_thread():
+            return self._core.run_owned(self.remove_signal_handler, sig)
         self._check_signal(sig)
-        if self._signal_handlers.pop(sig, None) is None:
+        if sig not in self._signal_handlers:
             return False
         handler = signal.default_int_handler if sig == signal.SIGINT else signal.SIG_DFL
         try:
@@ -699,8 +707,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             if exc.errno == errno.EINVAL:
                 raise RuntimeError(f"sig {sig} cannot be caught") from None
             raise
-        except ValueError:
-            pass  # not the main thread (interpreter shutdown)
+        del self._signal_handlers[sig]
         if not self._signal_handlers:
             self._close_signal_socket()
         return True
@@ -712,8 +719,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             raise ValueError(f"invalid signal number {sig}")
 
     def _read_signals(self):
+        rsock = self._signal_rsock
+        if rsock is None:
+            return
         try:
-            data = self._signal_rsock.recv(4096)
+            data = rsock.recv(4096)
         except (BlockingIOError, InterruptedError):
             return
         for signum in data:
@@ -726,9 +736,9 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         rsock, wsock = self._signal_rsock, self._signal_wsock
         if rsock is None:
             return
-        self._signal_rsock = self._signal_wsock = None
         if not self.is_closed():
             self.remove_reader(rsock.fileno())
+        self._signal_rsock = self._signal_wsock = None
         if self._signal_wakeup_set:
             self._signal_wakeup_set = False
             try:
@@ -807,10 +817,56 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         _check_not_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:
             raise ValueError("the socket must be non-blocking")
-        view = memoryview(data).cast("B")
-        while len(view):
-            sent = await self._sock_io(sock, True, lambda: sock.send(view))
-            view = view[sent:]
+        raw_view = memoryview(data)
+        view = raw_view
+        try:
+            if raw_view.ndim != 1 or raw_view.format != "B":
+                view = raw_view.cast("B")
+            if not view.nbytes:
+                return
+            while view.nbytes:
+                try:
+                    sent = sock.send(view)
+                except (BlockingIOError, InterruptedError):
+                    break
+                next_view = view[sent:]
+                if view is not raw_view:
+                    view.release()
+                view = next_view
+            else:
+                return
+            future = self.create_future()
+            fd = sock.fileno()
+
+            def ready():
+                nonlocal view
+                if future.done():
+                    return
+                try:
+                    sent = sock.send(view)
+                except (BlockingIOError, InterruptedError):
+                    return
+                except (SystemExit, KeyboardInterrupt):
+                    raise
+                except BaseException as exc:
+                    future.set_exception(exc)
+                    return
+                next_view = view[sent:]
+                if view is not raw_view:
+                    view.release()
+                view = next_view
+                if not view.nbytes:
+                    future.set_result(None)
+
+            handle = self.add_writer(fd, ready)
+            try:
+                await future
+            finally:
+                self._unwatch(fd, True, handle)
+        finally:
+            if view is not raw_view:
+                view.release()
+            raw_view.release()
 
     async def sock_sendto(self, sock, data, address):
         return await self._sock_io(sock, True, lambda: sock.sendto(data, address))
@@ -939,7 +995,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         except BaseException:
             made.cancel()
             resume.cancel()
-            if not tls.is_closing():
+            if not tls._is_own_closing():
                 tls._force_close(None)
                 transport.abort()
             raise

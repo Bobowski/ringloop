@@ -6,6 +6,7 @@ HANDSHAKE_TIMEOUT = 60.0
 SHUTDOWN_TIMEOUT = 30.0
 cdef Py_ssize_t _TLS_READ_SIZE = 16384
 cdef Py_ssize_t _TLS_SCRATCH_SIZE = 65536
+cdef Py_ssize_t _TLS_WRITE_CHUNK = 262144
 
 cdef int _TLS_HANDSHAKE = 1
 cdef int _TLS_OPEN = 2
@@ -61,6 +62,8 @@ cdef class SSLTransport:
     cdef bint _eof_seen
     cdef bint _eof_pending
     cdef bint _defer_read
+    cdef bint _defer_pause
+    cdef bint _pause_deferred
     cdef bint _app_paused_writing
     cdef bint _own_held              # the raw transport does not read, because of _own_output
 
@@ -111,6 +114,8 @@ cdef class SSLTransport:
         self._eof_seen = False
         self._eof_pending = False
         self._defer_read = False
+        self._defer_pause = False
+        self._pause_deferred = False
         self._app_paused_writing = False
         self._backlog = None
         self._backlog_size = 0
@@ -135,7 +140,7 @@ cdef class SSLTransport:
             get_buf = protocol.get_buffer
             buf_upd = protocol.buffer_updated
         else:
-            data_recv = protocol.data_received
+            data_recv = getattr(protocol, "data_received", None)
         with cython.critical_section(self):
             self._app = protocol
             self._app_get_buffer = get_buf
@@ -261,9 +266,13 @@ cdef class SSLTransport:
 
     cdef void _maybe_pause_writing(self) except *:
         cdef object app
-        if self._app_paused_writing or not self._app_made or self._app_lost:
+        if (self._state != _TLS_OPEN or ll_load_int_relaxed(&self._closing)
+                or self._app_paused_writing or not self._app_made or self._app_lost):
             return
         if self._total_buffered() <= self._high:
+            return
+        if self._defer_pause:
+            self._pause_deferred = True
             return
         self._app_paused_writing = True
         app = self._app
@@ -304,12 +313,25 @@ cdef class SSLTransport:
 
     def pause_writing(self):
         cdef object app
-        if self._app_paused_writing or not self._app_made or self._app_lost:
+        if (self._state != _TLS_OPEN or ll_load_int_relaxed(&self._closing)
+                or self._app_paused_writing or not self._app_made or self._app_lost):
+            return
+        if self._defer_pause:
+            self._pause_deferred = True
             return
         self._app_paused_writing = True
         app = self._app
         if app is not None:
             app.pause_writing()
+
+    cdef void _finish_deferred_pause(self) except *:
+        cdef bint deferred = self._pause_deferred
+        self._defer_pause = False
+        self._pause_deferred = False
+        if (deferred and self._state == _TLS_OPEN and not ll_load_int_relaxed(&self._closing)
+                and not self._app_paused_writing and self._app_made and not self._app_lost
+                and (self._total_buffered() > self._high or getattr(self._raw, "_protocol_paused", False))):
+            self.pause_writing()
 
     def resume_writing(self):
         self._own_output = 0
@@ -545,9 +567,15 @@ cdef class SSLTransport:
                     else:
                         rest.append(chunk)
                 if rest is not None:
-                    self._app_data_received(b"".join(rest))
+                    if self._app_data_received is not None:
+                        self._app_data_received(b"".join(rest))
+                    else:
+                        self._app.data_received(b"".join(rest))
                 elif first is not None:
-                    self._app_data_received(first)
+                    if self._app_data_received is not None:
+                        self._app_data_received(first)
+                    else:
+                        self._app.data_received(first)
                 if ssl_err is not None:
                     self._sync_outgoing()
                     if self._outgoing.pending:
@@ -578,9 +606,15 @@ cdef class SSLTransport:
                 except ssl.SSLError as exc:
                     ssl_err = exc
                 if rest is not None:
-                    self._app_data_received(b"".join(rest))
+                    if self._app_data_received is not None:
+                        self._app_data_received(b"".join(rest))
+                    else:
+                        self._app.data_received(b"".join(rest))
                 elif first is not None:
-                    self._app_data_received(first)
+                    if self._app_data_received is not None:
+                        self._app_data_received(first)
+                    else:
+                        self._app.data_received(first)
                 if ssl_err is not None:
                     self._sync_outgoing()
                     if self._outgoing.pending:
@@ -703,16 +737,82 @@ cdef class SSLTransport:
             raise TypeError(
                 f"data: expecting a bytes-like instance, got {type(data).__name__}"
             )
-        if data and self._state == _TLS_OPEN and not self._is_closing_c():
+        if data and self._state == _TLS_OPEN and not self._is_closing_owned():
             self._write(data)
 
     def writelines(self, list_of_data):
+        cdef tuple seq = None
+        cdef Py_ssize_t count = 0, i, n, total = 0
+        cdef bint all_bytes = False, prev_defer
+        cdef bytearray pending = None
+        cdef bytes piece
+        cdef object item
         if self._core is not None and not owned(self._core):
             return self._core._claimed_call(SSLTransport.writelines, (self, list_of_data))
-        if self._state != _TLS_OPEN or self._is_closing_c():
+        if self._state != _TLS_OPEN or self._is_closing_owned():
             return
-        data = b"".join(list_of_data)
-        if data and self._state == _TLS_OPEN and not self._is_closing_c():
+        if type(list_of_data) is tuple:
+            seq = <tuple>list_of_data
+            count = PyTuple_GET_SIZE(seq)
+            all_bytes = True
+        elif type(list_of_data) is list:
+            with cython.critical_section(list_of_data):
+                seq = tuple(list_of_data)
+            count = PyTuple_GET_SIZE(seq)
+            all_bytes = True
+        if all_bytes:
+            for i in range(count):
+                item = <object>PyTuple_GET_ITEM(seq, i)
+                if type(item) is not bytes:
+                    all_bytes = False
+                    break
+                n = PyBytes_GET_SIZE(item)
+                if n > PY_SSIZE_T_MAX - total:
+                    raise MemoryError()
+                total += n
+            if all_bytes:
+                if total == 0:
+                    return
+                if count == 1:
+                    self._write(<object>PyTuple_GET_ITEM(seq, 0))
+                    return
+                if total <= _TLS_READ_SIZE:
+                    self._write(b"".join(seq))
+                    return
+                prev_defer = self._defer_pause
+                self._defer_pause = True
+                try:
+                    for i in range(count):
+                        if self._state != _TLS_OPEN or self._is_closing_owned():
+                            return
+                        piece = <bytes>PyTuple_GET_ITEM(seq, i)
+                        n = PyBytes_GET_SIZE(piece)
+                        if n == 0:
+                            continue
+                        if n >= _TLS_READ_SIZE:
+                            if pending is not None and len(pending):
+                                self._write(bytes(pending))
+                                pending.clear()
+                                if self._state != _TLS_OPEN or self._is_closing_owned():
+                                    return
+                            self._write(piece)
+                        else:
+                            if pending is None:
+                                pending = bytearray()
+                            if len(pending) + n > _TLS_READ_SIZE:
+                                self._write(bytes(pending))
+                                pending.clear()
+                                if self._state != _TLS_OPEN or self._is_closing_owned():
+                                    return
+                            pending += piece
+                    if pending is not None and len(pending) and self._state == _TLS_OPEN and not self._is_closing_owned():
+                        self._write(bytes(pending))
+                finally:
+                    if not prev_defer:
+                        self._finish_deferred_pause()
+                return
+        data = b"".join(seq if seq is not None else list_of_data)
+        if data and self._state == _TLS_OPEN and not self._is_closing_owned():
             self._write(data)
 
     cdef void _queue_backlog(self, bytes chunk) except *:
@@ -724,9 +824,10 @@ cdef class SSLTransport:
         self._maybe_pause_writing()
 
     cdef void _write(self, object data) except *:
-        cdef Py_ssize_t total, n, written = 0
-        cdef object view, sub
+        cdef Py_ssize_t total, n, written = 0, end
+        cdef object raw_view = None, view = None, sub = None
         cdef bytes rem_bytes
+        cdef bint is_mv = False, prev_defer = False, own_mv = False
         if self._backlog is not None:
             self._queue_backlog(bytes(data))
             return
@@ -737,40 +838,140 @@ cdef class SSLTransport:
             total = PyByteArray_GET_SIZE(data)
             view = data
         else:
-            view = memoryview(data)
-            if not view.c_contiguous:
-                view.release()
+            raw_view = memoryview(data)
+            if not raw_view.c_contiguous:
+                raw_view.release()
                 raise BufferError("memoryview: underlying buffer is not C-contiguous")
-            if view.ndim != 1 or view.format != "B":
-                view = view.cast("B")
+            if raw_view.ndim != 1 or raw_view.format != "B":
+                view = raw_view.cast("B")
+            else:
+                view = raw_view
             total = view.nbytes
+            is_mv = True
+            own_mv = True
         if total == 0:
+            if own_mv:
+                if view is not raw_view:
+                    view.release()
+                raw_view.release()
             return
-        if self._outgoing.pending:
-            self._flush_own()  # not the application's output
         try:
-            while written < total:
-                sub = view if written == 0 else view[written:]
-                n = self._sslobj.write(sub)
-                if n <= 0:
-                    break
-                written += n
-        except _TLS_WANT:
+            if self._outgoing.pending:
+                self._flush_own()
+                if self._state != _TLS_OPEN or self._is_closing_owned():
+                    return
+                if self._backlog is not None:
+                    self._queue_backlog(bytes(view))
+                    return
+            if total > _TLS_WRITE_CHUNK:
+                if not is_mv:
+                    raw_view = memoryview(view)
+                    view = raw_view
+                    own_mv = True
+                prev_defer = self._defer_pause
+                self._defer_pause = True
+                try:
+                    while written < total:
+                        end = written + _TLS_WRITE_CHUNK
+                        if end > total:
+                            end = total
+                        while written < end:
+                            sub = view[written:end]
+                            try:
+                                n = self._sslobj.write(sub)
+                            except _TLS_WANT:
+                                self._sync_outgoing()
+                                rem_bytes = bytes(view[written:])
+                                sub.release()
+                                sub = None
+                                self._queue_backlog(rem_bytes)
+                                self._flush()
+                                return
+                            except (SystemExit, KeyboardInterrupt):
+                                raise
+                            except BaseException as exc:
+                                self._sync_outgoing()
+                                sub.release()
+                                sub = None
+                                self._fatal_error(exc, "Fatal error on SSL protocol")
+                                return
+                            sub.release()
+                            sub = None
+                            if n <= 0:
+                                self._sync_outgoing()
+                                self._flush()
+                                return
+                            written += n
+                        self._sync_outgoing()
+                        self._flush()
+                        if self._state != _TLS_OPEN or self._is_closing_owned():
+                            return
+                finally:
+                    if sub is not None:
+                        sub.release()
+                        sub = None
+                    if not prev_defer:
+                        self._finish_deferred_pause()
+                return
+            try:
+                while written < total:
+                    if written == 0:
+                        sub = view
+                    else:
+                        if not is_mv:
+                            raw_view = memoryview(view)
+                            view = raw_view
+                            is_mv = True
+                            own_mv = True
+                        sub = view[written:]
+                    n = self._sslobj.write(sub)
+                    if is_mv and sub is not view:
+                        sub.release()
+                    sub = None
+                    if n <= 0:
+                        break
+                    written += n
+            except _TLS_WANT:
+                self._sync_outgoing()
+                if is_mv and sub is not view and sub is not None:
+                    rem_bytes = bytes(sub)
+                    sub.release()
+                elif written == 0:
+                    rem_bytes = bytes(view)
+                else:
+                    rem_bytes = bytes(view[written:])
+                sub = None
+                if own_mv:
+                    if view is not raw_view:
+                        view.release()
+                    raw_view.release()
+                    own_mv = False
+                self._queue_backlog(rem_bytes)
+                self._flush()
+                return
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                self._sync_outgoing()
+                if is_mv and sub is not view and sub is not None:
+                    sub.release()
+                sub = None
+                if own_mv:
+                    if view is not raw_view:
+                        view.release()
+                    raw_view.release()
+                    own_mv = False
+                self._fatal_error(exc, "Fatal error on SSL protocol")
+                return
             self._sync_outgoing()
-            rem_bytes = bytes(view) if written == 0 else bytes(view[written:])
-            view = sub = None
-            self._queue_backlog(rem_bytes)
-            self._flush()
-            return
-        except (SystemExit, KeyboardInterrupt):
-            raise
-        except BaseException as exc:
-            self._sync_outgoing()
-            view = sub = None
-            self._fatal_error(exc, "Fatal error on SSL protocol")
-            return
-        self._sync_outgoing()
-        view = sub = None
+        finally:
+            if is_mv and sub is not view and sub is not None:
+                sub.release()
+            sub = None
+            if own_mv:
+                if view is not raw_view:
+                    view.release()
+                raw_view.release()
         self._flush()
 
     cdef void _retry_backlog(self) except *:
@@ -872,6 +1073,17 @@ cdef class SSLTransport:
 
     # -- closing -------------------------------------------------------------
 
+    cdef inline bint _is_closing_owned(self) except -1:
+        cdef object raw
+        if ll_load_int_relaxed(&self._closing):
+            return True
+        raw = self._raw
+        if raw is None:
+            return False
+        if type(raw) is Transport:
+            return bool(ll_load_int_relaxed(&(<Transport>raw).closing))
+        return bool(raw.is_closing())
+
     cdef inline bint _is_closing_c(self) except -1:
         cdef object raw
         if ll_load_int_relaxed(&self._closing):
@@ -883,6 +1095,9 @@ cdef class SSLTransport:
         if type(raw) is Transport:
             return bool(ll_load_int_relaxed(&(<Transport>raw).closing))
         return bool(raw.is_closing())
+
+    def _is_own_closing(self):
+        return bool(ll_load_int_relaxed(&self._closing))
 
     def is_closing(self):
         return bool(self._is_closing_c())
@@ -944,7 +1159,7 @@ cdef class SSLTransport:
             self._sync_outgoing()
             if self._outgoing.pending:
                 self._flush_own()
-            if self._eof_seen or self._raw is None:
+            if self._eof_seen or self._eof_pending or self._raw is None:
                 self._finish_shutdown()
             return
         except (SystemExit, KeyboardInterrupt):

@@ -232,29 +232,67 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
 
     @loop_owned
     def write(self, data):
-        if isinstance(data, bytearray):
-            data = memoryview(data)
-        if not data:
-            return
-        if self._conn_lost or self._closing:
-            self._conn_lost += 1
-            return
-        if not self._buffer:
-            try:
-                n = os.write(self._fileno, data)
-            except (BlockingIOError, InterruptedError):
-                n = 0
-            except (SystemExit, KeyboardInterrupt):
-                raise
-            except BaseException as exc:
-                self._fatal_error(exc, "Fatal write error on pipe transport")
+        if type(data) is bytes:
+            if not data:
                 return
-            if n == len(data):
+            if self._conn_lost or self._closing:
+                self._conn_lost += 1
                 return
-            if n > 0:
-                data = memoryview(data)[n:]
-            self._loop.add_writer(self._fileno, self._write_ready)
-        self._buffer += data
+            if not self._buffer:
+                try:
+                    n = os.write(self._fileno, data)
+                except (BlockingIOError, InterruptedError):
+                    n = 0
+                except (SystemExit, KeyboardInterrupt):
+                    raise
+                except BaseException as exc:
+                    self._fatal_error(exc, "Fatal write error on pipe transport")
+                    return
+                if n == len(data):
+                    return
+                if n > 0:
+                    data = data[n:]
+                self._loop.add_writer(self._fileno, self._write_ready)
+            self._buffer += data
+            self._maybe_pause()
+            return
+        raw_view = memoryview(data)
+        view = raw_view
+        try:
+            if not raw_view.c_contiguous:
+                raise BufferError("memoryview: underlying buffer is not C-contiguous")
+            if raw_view.ndim != 1 or raw_view.format != "B":
+                view = raw_view.cast("B")
+            total = view.nbytes
+            if total == 0:
+                return
+            if self._conn_lost or self._closing:
+                self._conn_lost += 1
+                return
+            if not self._buffer:
+                try:
+                    n = os.write(self._fileno, view)
+                except (BlockingIOError, InterruptedError):
+                    n = 0
+                except (SystemExit, KeyboardInterrupt):
+                    raise
+                except BaseException as exc:
+                    self._fatal_error(exc, "Fatal write error on pipe transport")
+                    return
+                if n == total:
+                    return
+                if n > 0:
+                    with view[n:] as rem:
+                        self._buffer += rem
+                else:
+                    self._buffer += view
+                self._loop.add_writer(self._fileno, self._write_ready)
+            else:
+                self._buffer += view
+        finally:
+            if view is not raw_view:
+                view.release()
+            raw_view.release()
         self._maybe_pause()
 
     def _write_ready(self):
@@ -395,6 +433,7 @@ class ProcessTransport(asyncio.SubprocessTransport):
         self._exit_waiters = set()
         self._pending_calls = collections.deque()
         self._pipes = {}
+        self._handed_pipes = set()
         self._finished = False
         self._pidfd = -1
         self._proc = None
@@ -461,25 +500,57 @@ class ProcessTransport(asyncio.SubprocessTransport):
         except RuntimeError:
             proc.wait()
 
+    def _close_unhanded_pipes(self):
+        proc = self._proc
+        if proc is None:
+            return
+        for fd_idx, raw_pipe in ((0, proc.stdin), (1, proc.stdout), (2, proc.stderr)):
+            if raw_pipe is not None and fd_idx not in self._handed_pipes:
+                try:
+                    raw_pipe.close()
+                except OSError:
+                    pass
+
+    def _close_connected_pipes(self, loop_closed):
+        for proto in self._pipes.values():
+            if proto is not None and proto.pipe is not None:
+                if not loop_closed:
+                    proto.pipe.close()
+                elif getattr(proto.pipe, "_pipe", None) is not None:
+                    try:
+                        proto.pipe._pipe.close()
+                    except OSError:
+                        pass
+                    proto.pipe._pipe = None
+                    proto.pipe._fileno = -1
+
     async def _connect_pipes(self, waiter):
-        handed = set()
         try:
             proc, loop = self._proc, self._loop
             if proc is None or self._closed:
+                self._close_unhanded_pipes()
                 return
-            if proc.stdin is not None:
-                handed.add(0)
-                _, pipe = await loop.connect_write_pipe(lambda: _PipeToProcess(self, 0), proc.stdin)
-                self._pipes[0] = pipe
-            if proc.stdout is not None:
-                handed.add(1)
-                _, pipe = await loop.connect_read_pipe(lambda: _PipeToProcess(self, 1), proc.stdout)
-                self._pipes[1] = pipe
-            if proc.stderr is not None:
-                handed.add(2)
-                _, pipe = await loop.connect_read_pipe(lambda: _PipeToProcess(self, 2), proc.stderr)
-                self._pipes[2] = pipe
+            for fd_idx, raw_pipe, is_write in ((0, proc.stdin, True), (1, proc.stdout, False), (2, proc.stderr, False)):
+                if raw_pipe is None:
+                    continue
+                if self._closed or self._protocol is None:
+                    self._close_connected_pipes(loop.is_closed())
+                    self._close_unhanded_pipes()
+                    return
+                self._handed_pipes.add(fd_idx)
+                try:
+                    if is_write:
+                        _, pipe = await loop.connect_write_pipe(lambda i=fd_idx: _PipeToProcess(self, i), raw_pipe)
+                    else:
+                        _, pipe = await loop.connect_read_pipe(lambda i=fd_idx: _PipeToProcess(self, i), raw_pipe)
+                except BaseException:
+                    if not raw_pipe.closed:
+                        self._handed_pipes.discard(fd_idx)
+                    raise
+                self._pipes[fd_idx] = pipe
             if self._closed or self._protocol is None:
+                self._close_connected_pipes(loop.is_closed())
+                self._close_unhanded_pipes()
                 return
             loop.call_soon(self._protocol.connection_made, self)
             for callback, data in self._pending_calls:
@@ -488,21 +559,12 @@ class ProcessTransport(asyncio.SubprocessTransport):
         except (SystemExit, KeyboardInterrupt):
             raise
         except BaseException as exc:
-            for proto in self._pipes.values():
-                if proto is not None and proto.pipe is not None:
-                    proto.pipe.close()
-            proc = self._proc
-            if proc is not None:
-                for fd_idx, raw_pipe in ((0, proc.stdin), (1, proc.stdout), (2, proc.stderr)):
-                    if raw_pipe is not None and fd_idx not in handed:
-                        try:
-                            raw_pipe.close()
-                        except OSError:
-                            pass
-            if waiter is not None and not waiter.cancelled():
+            self._close_connected_pipes(self._loop.is_closed())
+            self._close_unhanded_pipes()
+            if waiter is not None and not waiter.done():
                 waiter.set_exception(exc)
         else:
-            if waiter is not None and not waiter.cancelled():
+            if not self._closed and waiter is not None and not waiter.done():
                 waiter.set_result(None)
 
     def _call(self, callback, *data):
@@ -620,17 +682,8 @@ class ProcessTransport(asyncio.SubprocessTransport):
         if connect_task is not None and not connect_task.done():
             connect_task.cancel()
         loop_closed = self._loop.is_closed()
-        for proto in self._pipes.values():
-            if proto is not None and proto.pipe is not None:
-                if not loop_closed:
-                    proto.pipe.close()
-                elif getattr(proto.pipe, "_pipe", None) is not None:
-                    try:
-                        proto.pipe._pipe.close()
-                    except OSError:
-                        pass
-                    proto.pipe._pipe = None
-                    proto.pipe._fileno = -1
+        self._close_connected_pipes(loop_closed)
+        self._close_unhanded_pipes()
         proc = self._proc
         kill_denied = False
         if proc is not None and self._returncode is None and proc.poll() is None:
@@ -802,8 +855,9 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
             except BaseException as exc:
                 self._fatal_error(exc, "Fatal write error on datagram transport")
                 return
-        self._buffer.append((bytes(data), addr))
-        self._buffer_size += len(data) + 8
+        raw = bytes(data)
+        self._buffer.append((raw, addr))
+        self._buffer_size += len(raw) + 8
         self._maybe_pause()
 
     def _write_ready(self):
