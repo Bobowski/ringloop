@@ -3250,3 +3250,63 @@ def test_l3_b3_b4_b5_b6_b7_misc_edge_cases(backend, tmp_path):
         assert called == []
     finally:
         srv.close()
+
+
+def test_sock_io_resolves_method_on_retry(backend):
+    """_sock_io resolves the socket method on each attempt, matching asyncio.
+
+    CPython's test_sock_lowlevel.test_sendto_blocking replaces sock.sendto
+    via call_soon after the first call raises BlockingIOError.
+    """
+    async def main():
+        loop = asyncio.get_running_loop()
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server,
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client,
+        ):
+            server.bind((HOST, 0))
+            client.bind((HOST, 0))
+            server.setblocking(False)
+            client.setblocking(False)
+            addr = server.getsockname()
+            payload = b"hello-retry"
+
+            # sock_sendto: mock initially raises BlockingIOError, then gets replaced
+            mock_client = mock.Mock(client)
+            mock_client.gettimeout = client.gettimeout
+            mock_client.fileno = client.fileno
+            mock_client.sendto.configure_mock(side_effect=BlockingIOError)
+            loop.call_soon(lambda: setattr(mock_client, "sendto", client.sendto))
+            sent = await asyncio.wait_for(
+                loop.sock_sendto(mock_client, payload, addr), 2.0
+            )
+            assert sent == len(payload)
+
+            # sock_recvfrom: mock initially raises BlockingIOError, then gets replaced
+            mock_server = mock.Mock(server)
+            mock_server.gettimeout = server.gettimeout
+            mock_server.fileno = server.fileno
+            mock_server.recvfrom.configure_mock(side_effect=BlockingIOError)
+            loop.call_soon(lambda: setattr(mock_server, "recvfrom", server.recvfrom))
+            received, peer = await asyncio.wait_for(
+                loop.sock_recvfrom(mock_server, 4096), 2.0
+            )
+            assert received == payload
+            assert peer == client.getsockname()
+
+            # Debug-mode non-blocking check runs before attribute lookup on sock
+            prev_debug = loop.get_debug()
+            loop.set_debug(True)
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blocking:
+                    blocking.setblocking(True)
+                    bad = mock.Mock(spec=["gettimeout", "fileno"])
+                    bad.gettimeout.return_value = None
+                    bad.fileno.return_value = blocking.fileno()
+                    with pytest.raises(ValueError, match="the socket must be non-blocking"):
+                        await loop.sock_sendto(bad, b"x", addr)
+            finally:
+                loop.set_debug(prev_debug)
+
+    run(main(), backend)
+

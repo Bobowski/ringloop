@@ -761,14 +761,14 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
 
     # -- sock_* --------------------------------------------------------------
 
-    async def _sock_io(self, sock, writing, method, *args):
-        """Run `method(*args)` now, or each time the socket becomes ready."""
+    async def _sock_io(self, sock, writing, method_name, *args):
+        """Run `getattr(sock, method_name)(*args)` now, or each time the socket becomes ready."""
         if type(sock) is not socket.socket:  # asked first: isinstance() is slow to say no
             _check_not_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:  # as asyncio: checked in debug mode
             raise ValueError("the socket must be non-blocking")
         try:
-            return method(*args)
+            return getattr(sock, method_name)(*args)
         except (BlockingIOError, InterruptedError):
             pass
         future = self.create_future()
@@ -778,7 +778,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             if future.done():
                 return
             try:
-                result = method(*args)
+                result = getattr(sock, method_name)(*args)
             except (BlockingIOError, InterruptedError):
                 return
             except (SystemExit, KeyboardInterrupt):
@@ -853,15 +853,15 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             self._unwatch(fd, False, handle)
 
     async def sock_recv_into(self, sock, buf):
-        return await self._sock_io(sock, False, sock.recv_into, buf)
+        return await self._sock_io(sock, False, "recv_into", buf)
 
     async def sock_recvfrom(self, sock, bufsize):
-        return await self._sock_io(sock, False, sock.recvfrom, bufsize)
+        return await self._sock_io(sock, False, "recvfrom", bufsize)
 
     async def sock_recvfrom_into(self, sock, buf, nbytes=0):
         if not nbytes:
             nbytes = len(buf)
-        return await self._sock_io(sock, False, sock.recvfrom_into, buf, nbytes)
+        return await self._sock_io(sock, False, "recvfrom_into", buf, nbytes)
 
     async def sock_sendall(self, sock, data):
         if type(sock) is not socket.socket:
@@ -939,15 +939,12 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             raw_view.release()
 
     async def sock_sendto(self, sock, data, address):
-        return await self._sock_io(sock, True, sock.sendto, data, address)
+        return await self._sock_io(sock, True, "sendto", data, address)
 
     async def sock_accept(self, sock):
-        def attempt():
-            conn, address = sock.accept()
-            conn.setblocking(False)
-            return conn, address
-
-        return await self._sock_io(sock, False, attempt)
+        conn, address = await self._sock_io(sock, False, "accept")
+        conn.setblocking(False)
+        return conn, address
 
     async def sock_connect(self, sock, address):
         _check_not_ssl_socket(sock)
