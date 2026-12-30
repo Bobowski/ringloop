@@ -9,6 +9,7 @@ two system calls are in the core (`_core.DatagramIO`).
 import asyncio
 import collections
 import errno
+import functools
 import inspect
 import logging
 import os
@@ -23,9 +24,30 @@ from asyncio.trsock import TransportSocket
 
 from ._core import DatagramIO, hold_socket, let_go_socket
 from ._core import Transport as StreamTransport
-from ._owner import loop_owned, loop_owned_close
 
 HIGH_WATER = 64 * 1024
+
+
+def loop_owned(method):
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        core = self._loop._core
+        if core.on_owner_thread():
+            return method(self, *args, **kwargs)
+        return core.run_owned(functools.partial(method, self, *args, **kwargs))
+
+    return call
+
+
+def loop_owned_close(method):
+    @functools.wraps(method)
+    def call(self):
+        core = self._loop._core
+        if core.on_owner_thread():
+            return method(self)
+        return core.run_owned_or_schedule(functools.partial(method, self))
+
+    return call
 
 
 def _describe(transport, fd, closed):
@@ -85,20 +107,30 @@ class ReadPipeTransport(asyncio.ReadTransport):
         super().__init__(extra)
         self._extra["pipe"] = pipe
         self._loop = loop
-        self._pipe = pipe
-        self._fileno = pipe.fileno()
+        self._pipe = None
+        self._fileno = -1
         self._protocol = protocol
         self._closing = False
         self._paused = False
-        mode = os.fstat(self._fileno).st_mode
+        fileno = pipe.fileno()
+        mode = os.fstat(fileno).st_mode
         if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or stat.S_ISCHR(mode)):
-            self._pipe = None
             raise ValueError("Pipe transport is for pipes/sockets only.")
-        os.set_blocking(self._fileno, False)
-        loop.call_soon(protocol.connection_made, self)
-        loop.call_soon(self._add_reader)
-        if waiter is not None:
-            loop.call_soon(_set_waiter, waiter)
+        if loop.is_closed():
+            raise RuntimeError("Event loop is closed")
+        os.set_blocking(fileno, False)
+        handles = []
+        try:
+            handles.append(loop.call_soon(protocol.connection_made, self))
+            handles.append(loop.call_soon(self._add_reader))
+            if waiter is not None:
+                handles.append(loop.call_soon(_set_waiter, waiter))
+        except BaseException:
+            for h in handles:
+                h.cancel()
+            raise
+        self._pipe = pipe
+        self._fileno = fileno
 
     def _add_reader(self):
         if not self._closing and not self._paused:
@@ -149,7 +181,7 @@ class ReadPipeTransport(asyncio.ReadTransport):
 
     @loop_owned_close
     def close(self):
-        if not self._closing:
+        if not self._closing or (self._loop.is_closed() and self._pipe is not None):
             self._close(None)
 
     def _fatal_error(self, exc, message):
@@ -162,6 +194,16 @@ class ReadPipeTransport(asyncio.ReadTransport):
 
     def _close(self, exc):
         self._closing = True
+        if self._loop.is_closed():
+            pipe = self._pipe
+            self._pipe = None
+            self._protocol = None
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            return
         self._loop.remove_reader(self._fileno)
         self._loop.call_soon(self._call_connection_lost, exc)
 
@@ -188,28 +230,37 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
         super().__init__(extra)
         self._extra["pipe"] = pipe
         self._loop = loop
-        self._pipe = pipe
-        self._fileno = pipe.fileno()
+        self._pipe = None
+        self._fileno = -1
         self._protocol = protocol
         self._buffer = bytearray()
         self._conn_lost = 0
         self._closing = False
-        mode = os.fstat(self._fileno).st_mode
+        self._watching_close = False
+        fileno = pipe.fileno()
+        mode = os.fstat(fileno).st_mode
         is_char = stat.S_ISCHR(mode)
         is_fifo = stat.S_ISFIFO(mode)
         is_socket = stat.S_ISSOCK(mode)
         if not (is_char or is_fifo or is_socket):
-            self._pipe = None
             raise ValueError("Pipe transport is only for pipes, sockets and character devices")
-        os.set_blocking(self._fileno, False)
-        loop.call_soon(protocol.connection_made, self)
-        # A reader on the write end reports the other side closing.
-        self._watch_close = is_socket or is_fifo
-        self._watching_close = False
-        if self._watch_close:
-            loop.call_soon(self._add_close_watch)
-        if waiter is not None:
-            loop.call_soon(_set_waiter, waiter)
+        if loop.is_closed():
+            raise RuntimeError("Event loop is closed")
+        os.set_blocking(fileno, False)
+        handles = []
+        try:
+            handles.append(loop.call_soon(protocol.connection_made, self))
+            # A reader on the write end reports the other side closing.
+            if is_socket or is_fifo:
+                handles.append(loop.call_soon(self._add_close_watch))
+            if waiter is not None:
+                handles.append(loop.call_soon(_set_waiter, waiter))
+        except BaseException:
+            for h in handles:
+                h.cancel()
+            raise
+        self._pipe = pipe
+        self._fileno = fileno
 
     def _add_close_watch(self):
         if not self._closing and self._pipe is not None:
@@ -233,38 +284,20 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
 
     @loop_owned
     def write(self, data):
-        if type(data) is bytes:
-            if not data:
-                return
-            if self._conn_lost or self._closing:
-                self._conn_lost += 1
-                return
-            if not self._buffer:
-                try:
-                    n = os.write(self._fileno, data)
-                except (BlockingIOError, InterruptedError):
-                    n = 0
-                except (SystemExit, KeyboardInterrupt):
-                    raise
-                except BaseException as exc:
-                    self._fatal_error(exc, "Fatal write error on pipe transport")
-                    return
-                if n == len(data):
-                    return
-                if n > 0:
-                    data = data[n:]
-                self._loop.add_writer(self._fileno, self._write_ready)
-            self._buffer += data
-            self._maybe_pause()
-            return
-        raw_view = memoryview(data)
-        view = raw_view
+        is_bytes = type(data) is bytes
+        raw_view = view = None
         try:
-            if not raw_view.c_contiguous:
-                raise BufferError("memoryview: underlying buffer is not C-contiguous")
-            if raw_view.ndim != 1 or raw_view.format != "B":
-                view = raw_view.cast("B")
-            total = view.nbytes
+            if is_bytes:
+                view = data
+                total = len(data)
+            else:
+                raw_view = memoryview(data)
+                if not raw_view.c_contiguous:
+                    raise BufferError("memoryview: underlying buffer is not C-contiguous")
+                if raw_view.nbytes == 0:
+                    return
+                view = raw_view.cast("B") if raw_view.ndim != 1 or raw_view.format != "B" else raw_view
+                total = view.nbytes
             if total == 0:
                 return
             if self._conn_lost or self._closing:
@@ -283,17 +316,21 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
                 if n == total:
                     return
                 if n > 0:
-                    with view[n:] as rem:
-                        self._buffer += rem
+                    if is_bytes:
+                        self._buffer += view[n:]
+                    else:
+                        with view[n:] as rem:
+                            self._buffer += rem
                 else:
                     self._buffer += view
                 self._loop.add_writer(self._fileno, self._write_ready)
             else:
                 self._buffer += view
         finally:
-            if view is not raw_view:
-                view.release()
-            raw_view.release()
+            if raw_view is not None:
+                if view is not raw_view:
+                    view.release()
+                raw_view.release()
         self._maybe_pause()
 
     def _write_ready(self):
@@ -326,6 +363,9 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
 
     @loop_owned
     def write_eof(self):
+        if self._loop.is_closed():
+            self._close(None)
+            return
         if self._closing:
             return
         self._closing = True
@@ -346,7 +386,7 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
 
     @loop_owned_close
     def close(self):
-        if self._pipe is not None and not self._closing:
+        if self._pipe is not None and (not self._closing or self._loop.is_closed()):
             self.write_eof()
 
     @loop_owned_close
@@ -362,7 +402,23 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
         self._close(exc)
 
     def _close(self, exc=None):
-        if self._pipe is None or self._conn_lost:
+        if self._pipe is None:
+            return
+        if self._loop.is_closed():
+            self._closing = True
+            self._buffer.clear()
+            self._watching_close = False
+            self._conn_lost += 1
+            pipe = self._pipe
+            self._pipe = None
+            self._fileno = -1
+            self._protocol = None
+            try:
+                pipe.close()
+            except OSError:
+                pass
+            return
+        if self._conn_lost:
             return
         self._closing = True
         if self._buffer:
@@ -406,14 +462,15 @@ class _PipeToProcess(asyncio.Protocol):
         self.pipe = transport
 
     def data_received(self, data):
-        self.proc._pipe_data_received(self.fd, data)
+        self.proc._call(self.proc._protocol.pipe_data_received, self.fd, data)
 
     def eof_received(self):
         pass
 
     def connection_lost(self, exc):
         self.disconnected = True
-        self.proc._pipe_connection_lost(self.fd, exc)
+        self.proc._call(self.proc._protocol.pipe_connection_lost, self.fd, exc)
+        self.proc._try_finish()
         self.proc = None
 
     def pause_writing(self):
@@ -512,18 +569,10 @@ class ProcessTransport(asyncio.SubprocessTransport):
                 except OSError:
                     pass
 
-    def _close_connected_pipes(self, loop_closed):
+    def _close_connected_pipes(self):
         for proto in self._pipes.values():
             if proto is not None and proto.pipe is not None:
-                if not loop_closed:
-                    proto.pipe.close()
-                elif getattr(proto.pipe, "_pipe", None) is not None:
-                    try:
-                        proto.pipe._pipe.close()
-                    except OSError:
-                        pass
-                    proto.pipe._pipe = None
-                    proto.pipe._fileno = -1
+                proto.pipe.close()
 
     async def _connect_pipes(self, waiter):
         try:
@@ -535,7 +584,7 @@ class ProcessTransport(asyncio.SubprocessTransport):
                 if raw_pipe is None:
                     continue
                 if self._closed or self._protocol is None:
-                    self._close_connected_pipes(loop.is_closed())
+                    self._close_connected_pipes()
                     self._close_unhanded_pipes()
                     return
                 self._handed_pipes.add(fd_idx)
@@ -550,7 +599,7 @@ class ProcessTransport(asyncio.SubprocessTransport):
                     raise
                 self._pipes[fd_idx] = pipe
             if self._closed or self._protocol is None:
-                self._close_connected_pipes(loop.is_closed())
+                self._close_connected_pipes()
                 self._close_unhanded_pipes()
                 return
             loop.call_soon(self._protocol.connection_made, self)
@@ -560,7 +609,7 @@ class ProcessTransport(asyncio.SubprocessTransport):
         except (SystemExit, KeyboardInterrupt, GeneratorExit):
             raise
         except BaseException as exc:
-            self._close_connected_pipes(self._loop.is_closed())
+            self._close_connected_pipes()
             self._close_unhanded_pipes()
             if waiter is not None and not waiter.done():
                 waiter.set_exception(exc)
@@ -573,13 +622,6 @@ class ProcessTransport(asyncio.SubprocessTransport):
             self._pending_calls.append((callback, data))
         else:
             self._loop.call_soon(callback, *data)
-
-    def _pipe_data_received(self, fd, data):
-        self._call(self._protocol.pipe_data_received, fd, data)
-
-    def _pipe_connection_lost(self, fd, exc):
-        self._call(self._protocol.pipe_connection_lost, fd, exc)
-        self._try_finish()
 
     def _on_exit(self):
         if self._pidfd >= 0:
@@ -688,9 +730,9 @@ class ProcessTransport(asyncio.SubprocessTransport):
                 connect_task._log_destroy_pending = False
                 coro = connect_task.get_coro()
                 if (coro is not None and inspect.iscoroutine(coro)
-                        and inspect.getcoroutinestate(coro) == inspect.CORO_CREATED):
+                        and inspect.getcoroutinestate(coro) in (inspect.CORO_CREATED, inspect.CORO_SUSPENDED)):
                     coro.close()
-        self._close_connected_pipes(loop_closed)
+        self._close_connected_pipes()
         self._close_unhanded_pipes()
         proc = self._proc
         kill_denied = False
@@ -748,8 +790,8 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
         except OSError:
             self._extra["peername"] = None
         self._loop = loop
-        self._sock = sock
-        self._fileno = sock.fileno()
+        self._sock = None
+        self._fileno = -1
         self._protocol = protocol
         self._address = address
         self._buffer = collections.deque()
@@ -760,16 +802,27 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
         self._conn_lost = 0
         self._io = None  # set: sendto() may try the core first
         self._recvfrom = self._sock_recvfrom
+        if loop.is_closed():
+            raise RuntimeError("Event loop is closed")
+        fileno = sock.fileno()
         if sock.family in (socket.AF_INET, socket.AF_INET6):
-            io = DatagramIO(loop._core, self._fileno, sock.family, self._extra["peername"] is not None)
+            io = DatagramIO(loop._core, fileno, sock.family, self._extra["peername"] is not None)
             self._recvfrom = io.recvfrom
             if not address or self._extra["peername"] is not None:
                 self._io = io
+        handles = []
+        try:
+            handles.append(loop.call_soon(protocol.connection_made, self))
+            handles.append(loop.call_soon(self._add_reader))
+            if waiter is not None:
+                handles.append(loop.call_soon(_set_waiter, waiter))
+        except BaseException:
+            for h in handles:
+                h.cancel()
+            raise
+        self._sock = sock
+        self._fileno = fileno
         hold_socket(sock)
-        loop.call_soon(protocol.connection_made, self)
-        loop.call_soon(self._add_reader)
-        if waiter is not None:
-            loop.call_soon(_set_waiter, waiter)
 
     def _add_reader(self):
         if not self._closing and not self._paused:
@@ -915,6 +968,9 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
 
     @loop_owned_close
     def close(self):
+        if self._loop.is_closed():
+            self._force_close(None)
+            return
         if self._closing:
             return
         self._closing = True
@@ -936,6 +992,15 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
         self._force_close(exc)
 
     def _force_close(self, exc):
+        if self._loop.is_closed():
+            self._closing = True
+            self._buffer.clear()
+            self._buffer_size = 0
+            self._writer_added = False
+            self._conn_lost += 1
+            self._close_socket()
+            self._protocol = None
+            return
         if self._conn_lost:
             return
         if self._buffer or self._writer_added:
@@ -968,7 +1033,8 @@ class DatagramTransport(_FlowControl, asyncio.DatagramTransport, asyncio.Transpo
 
     def _close_socket(self):
         sock, self._sock = self._sock, None
-        let_go_socket(sock)
+        if sock is not None:
+            let_go_socket(sock)
 
     def __repr__(self):
         return _describe(self, self._fileno, self._sock is None)
@@ -1091,18 +1157,35 @@ class ExtrasMixin:
 
     # -- subprocesses --------------------------------------------------------
 
-    async def _spawn(self, protocol_factory, args, shell, stdin, stdout, stderr, bufsize, kwargs):
+    async def _spawn(self, protocol_factory, args, want_shell, stdin, stdout, stderr,
+                     universal_newlines, shell, bufsize, text, encoding, errors, kwargs):
+        if universal_newlines:
+            raise ValueError("universal_newlines must be False")
+        if bool(shell) != want_shell:
+            raise ValueError(f"shell must be {want_shell}")
+        if bufsize != 0:
+            raise ValueError("bufsize must be 0")
+        if text:
+            raise ValueError("text must be False")
+        if encoding is not None:
+            raise ValueError("encoding must be None")
+        if errors is not None:
+            raise ValueError("errors must be None")
         protocol = protocol_factory()
         waiter = self.create_future()
         transport = ProcessTransport(
-            self, protocol, args, shell, stdin, stdout, stderr, bufsize, waiter, **kwargs)
+            self, protocol, args, want_shell, stdin, stdout, stderr, bufsize, waiter, **kwargs)
         try:
             await waiter
         except (SystemExit, KeyboardInterrupt):
             raise
+        except GeneratorExit:
+            transport.close()
+            raise
         except BaseException:
             transport.close()
-            await asyncio.shield(transport._wait())
+            if not self.is_closed():
+                await asyncio.shield(transport._wait())
             raise
         finally:
             waiter = None  # the exception's traceback holds this frame: no cycle through the future
@@ -1114,38 +1197,17 @@ class ExtrasMixin:
                                encoding=None, errors=None, text=None, **kwargs):
         if not isinstance(cmd, (bytes, str)):
             raise ValueError("cmd must be a string")
-        if universal_newlines:
-            raise ValueError("universal_newlines must be False")
-        if not shell:
-            raise ValueError("shell must be True")
-        if bufsize != 0:
-            raise ValueError("bufsize must be 0")
-        if text:
-            raise ValueError("text must be False")
-        if encoding is not None:
-            raise ValueError("encoding must be None")
-        if errors is not None:
-            raise ValueError("errors must be None")
-        return await self._spawn(protocol_factory, cmd, True, stdin, stdout, stderr, bufsize, kwargs)
+        return await self._spawn(
+            protocol_factory, cmd, True, stdin, stdout, stderr,
+            universal_newlines, shell, bufsize, text, encoding, errors, kwargs)
 
     async def subprocess_exec(self, protocol_factory, program, *args, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               universal_newlines=False, shell=False, bufsize=0,
                               encoding=None, errors=None, text=None, **kwargs):
-        if universal_newlines:
-            raise ValueError("universal_newlines must be False")
-        if shell:
-            raise ValueError("shell must be False")
-        if bufsize != 0:
-            raise ValueError("bufsize must be 0")
-        if text:
-            raise ValueError("text must be False")
-        if encoding is not None:
-            raise ValueError("encoding must be None")
-        if errors is not None:
-            raise ValueError("errors must be None")
-        return await self._spawn(protocol_factory, (program, *args), False,
-                                 stdin, stdout, stderr, bufsize, kwargs)
+        return await self._spawn(
+            protocol_factory, (program, *args), False, stdin, stdout, stderr,
+            universal_newlines, shell, bufsize, text, encoding, errors, kwargs)
 
     # -- datagrams -----------------------------------------------------------
 
@@ -1169,7 +1231,7 @@ class ExtrasMixin:
                 for addr in (local_addr, remote_addr):
                     if addr is not None and not isinstance(addr, str):
                         raise TypeError("string is expected")
-                if local_addr and local_addr[0] not in (0, "\x00"):
+                if local_addr and local_addr[0] != "\x00":
                     # Remove a stale socket file left by an earlier run.
                     try:
                         if stat.S_ISSOCK(os.stat(local_addr).st_mode):
@@ -1298,15 +1360,6 @@ class ExtrasMixin:
         finally:
             if total > 0:
                 _seek(file, offset)
-
-    async def _wait_writable(self, fd):
-        future = self.create_future()
-        self.add_writer(fd, _set_waiter, future)
-        handle = self._core._watch_handle(fd, 1)
-        try:
-            await future
-        finally:
-            self._unwatch(fd, True, handle)
 
     async def _sock_sendfile_fallback(self, sock, file, offset, count):
         _seek_start(file, offset)
@@ -1457,7 +1510,7 @@ def _seek(file, position):
     """Leave the file where the copy stopped, if it can seek at all."""
     try:
         file.seek(position)
-    except (AttributeError, OSError):
+    except (AttributeError, OSError, ValueError):
         pass
 
 

@@ -236,3 +236,22 @@ def test_l1_b4_closed_loop_reader_writer_parity(loop_kind):
     finally:
         s1.close()
         s2.close()
+
+
+def test_l2_b6_sock_recv_nbytes_kwarg(loop_kind):
+    if loop_kind == "asyncio":
+        pytest.skip("CPython BaseSelectorEventLoop uses 'n' while AbstractEventLoop/typeshed use 'nbytes'")
+    loop = _make_loop(loop_kind)
+    a, b = socket.socketpair()
+    a.setblocking(False)
+    b.setblocking(False)
+    try:
+        async def main():
+            await loop.sock_sendall(a, b"hello")
+            assert await loop.sock_recv(b, nbytes=16) == b"hello"
+
+        loop.run_until_complete(main())
+    finally:
+        a.close()
+        b.close()
+        loop.close()

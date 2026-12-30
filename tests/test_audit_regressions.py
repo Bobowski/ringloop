@@ -13,10 +13,14 @@ import contextvars
 import ctypes
 import errno as _errno
 import gc
+import inspect
+import io
 import os
 import socket
 import ssl
 import struct
+import subprocess
+import sys
 import threading
 import time
 import warnings
@@ -2402,3 +2406,438 @@ def test_l1_b5_closed_loop_releases_pool_and_scratch(backend):
     freed_on_del = after_close - after_del
     max_expected_kb = 8 * 1024 if backend == "uring" else 2 * 1024
     assert freed_on_del < max_expected_kb, (before, after_close, after_del, freed_on_del)
+
+
+def test_l2_b1_b2_closed_loop_extras_and_spawn_generator_exit(backend):
+    """Closed-loop pipe/UDP teardown and _spawn GeneratorExit must not crash or warn."""
+    old_hook = sys.unraisablehook
+    unraisable = []
+    sys.unraisablehook = lambda a: unraisable.append(a.exc_value)
+    try:
+        # 1. Closed-loop close()/abort()/write_eof() with empty & non-empty buffers.
+        for kind in ("read_pipe", "write_pipe", "write_pipe_buf", "datagram", "datagram_buf"):
+            loop = ringloop.new_event_loop(backend=backend)
+            extra_close = []
+            if kind == "read_pipe":
+                r, w = os.pipe()
+                f = os.fdopen(r, "rb", 0)
+                tr, _ = loop.run_until_complete(loop.connect_read_pipe(asyncio.Protocol, f))
+                extra_close.append(lambda w=w: os.close(w))
+            elif kind.startswith("write_pipe"):
+                r, w = os.pipe()
+                f = os.fdopen(w, "wb", 0)
+                tr, _ = loop.run_until_complete(loop.connect_write_pipe(asyncio.Protocol, f))
+                if kind == "write_pipe_buf":
+                    # Fill pipe buffer so _buffer is non-empty at close.
+                    tr.write(b"x" * (2 * 1024 * 1024))
+                extra_close.append(lambda r=r: os.close(r))
+            else:
+                tr, _ = loop.run_until_complete(
+                    loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=(HOST, 0))
+                )
+                if kind == "datagram_buf":
+                    tr._buffer.append((b"payload", (HOST, 9)))
+                    tr._buffer_size = 15
+            loop.close()
+            if kind.startswith("write_pipe"):
+                tr.write_eof()
+            tr.close()
+            if kind != "read_pipe":
+                tr.abort()
+            for fn in extra_close:
+                fn()
+
+        # 2. Pending connect_* / subprocess_exec GC after loop.close() emits no warnings.
+        with warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always")
+            for kind in ("read_pipe", "write_pipe", "datagram", "subprocess"):
+                loop = ringloop.new_event_loop(backend=backend)
+                f_close = []
+                if kind == "read_pipe":
+                    r, w = os.pipe()
+                    rf = os.fdopen(r, "rb", 0)
+                    t = loop.create_task(loop.connect_read_pipe(asyncio.Protocol, rf))
+                    f_close.append(lambda rf=rf, w=w: (rf.close() if not rf.closed else None, os.close(w)))
+                elif kind == "write_pipe":
+                    r, w = os.pipe()
+                    wf = os.fdopen(w, "wb", 0)
+                    t = loop.create_task(loop.connect_write_pipe(asyncio.Protocol, wf))
+                    f_close.append(lambda wf=wf, r=r: (wf.close() if not wf.closed else None, os.close(r)))
+                elif kind == "datagram":
+                    t = loop.create_task(
+                        loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=(HOST, 0))
+                    )
+                else:
+                    t = loop.create_task(
+                        loop.subprocess_exec(
+                            asyncio.SubprocessProtocol,
+                            sys.executable, "-c", "import time; time.sleep(10)",
+                        )
+                    )
+                t._log_destroy_pending = False
+                loop.run_until_complete(asyncio.sleep(0))
+                loop.close()
+                del t, loop
+                gc.collect()
+                for fn in f_close:
+                    fn()
+
+            # 3. _spawn GeneratorExit on a running loop does not raise RuntimeError or leak task.
+            loop = ringloop.new_event_loop(backend=backend)
+
+            async def run_gen_exit():
+                coro = loop.subprocess_exec(
+                    asyncio.SubprocessProtocol,
+                    sys.executable, "-c", "import time; time.sleep(10)",
+                )
+                coro.send(None)
+                coro.close()
+                await asyncio.sleep(0)
+
+            loop.run_until_complete(run_gen_exit())
+            loop.close()
+        rt_warns = [str(w.message) for w in ws if issubclass(w.category, RuntimeWarning)]
+        assert rt_warns == [], rt_warns
+        assert unraisable == [], [repr(e) for e in unraisable]
+    finally:
+        sys.unraisablehook = old_hook
+
+
+def test_l2_b3_b4_ssl_retry_backlog_resume_and_handshake_pause(backend, tls):
+    """SSLTransport backlog drain must resume; handshake/start_tls must sync pause cleanly."""
+    server_ctx, client_ctx = tls
+
+    # L2-B3: _retry_backlog into unpaused raw above low must still resume once raw drains.
+    class WantSSLObj:
+        def __init__(self, real):
+            self._real = real
+            self.want_next_write = False
+
+        def write(self, data):
+            if self.want_next_write:
+                raise ssl.SSLWantReadError()
+            return self._real.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    holder = []
+
+    class Ctx(ssl.SSLContext):
+        def wrap_bio(self, inc, out, **kw):
+            w = WantSSLObj(client_ctx.wrap_bio(inc, out, **kw))
+            holder.append(w)
+            return w
+
+    events = []
+
+    class P(asyncio.Protocol):
+        def pause_writing(self):
+            events.append(("pause", tc_ref[0].get_write_buffer_size()))
+
+        def resume_writing(self):
+            events.append(("resume", tc_ref[0].get_write_buffer_size()))
+
+    tc_ref = []
+
+    async def main_b3():
+        loop = asyncio.get_running_loop()
+        a, b = socket.socketpair()
+        a.setblocking(False)
+        b.setblocking(False)
+        wc, ws = loop.create_future(), loop.create_future()
+        tc = ringloop.tls.SSLTransport(
+            loop, P(), Ctx(ssl.PROTOCOL_TLS_CLIENT), wc,
+            server_side=False, server_hostname="localhost",
+        )
+        ts = ringloop.tls.SSLTransport(loop, P(), server_ctx, ws, server_side=True)
+        tc_ref.append(tc)
+        loop._core.make_transport(a, tc, None, None, None, True)
+        loop._core.make_transport(b, ts, None, None, None, True)
+        await asyncio.gather(wc, ws)
+        tc.set_write_buffer_limits(high=10000, low=2000)
+        tc.write(b"1" * 6000)
+        holder[0].want_next_write = True
+        tc.write(b"2" * 5000)
+        await asyncio.sleep(0.02)
+        holder[0].want_next_write = False
+        ts.write(b"x")
+        await asyncio.sleep(0.05)
+        assert [e[0] for e in events] == ["pause", "resume"], events
+        assert events[1][1] <= 2000, events
+        assert tc._protocol_paused is False
+        assert tc.get_write_buffer_size() == 0
+        tc.abort()
+        ts.abort()
+        await asyncio.sleep(0)
+
+    run(main_b3(), backend)
+
+    # L2-B4: raw paused before start_tls with StreamReaderProtocol must not double-pause.
+    async def main_b4():
+        loop = asyncio.get_running_loop()
+        exc_seen = []
+        loop.set_exception_handler(lambda _, ctx: exc_seen.append(ctx))
+
+        class RawMock(asyncio.Transport):
+            def __init__(self, proto):
+                super().__init__()
+                self._protocol = proto
+                self._low, self._high = 100, 400
+                self._buffered = 250
+                self._protocol_paused = False
+                self._closing = False
+                self._start_tls_compatible = True
+                self._peer_deliver = None
+
+            def set_protocol(self, p):
+                self._protocol = p
+
+            def get_protocol(self):
+                return self._protocol
+
+            def get_write_buffer_limits(self):
+                return (self._low, self._high)
+
+            def get_write_buffer_size(self):
+                return self._buffered
+
+            def set_write_buffer_limits(self, high=None, low=None):
+                if high is not None:
+                    self._high = high
+                if low is not None:
+                    self._low = low
+
+            def write(self, data):
+                self._peer_deliver(data)
+
+            def pause_reading(self):
+                pass
+
+            def resume_reading(self):
+                pass
+
+            def is_closing(self):
+                return self._closing
+
+            def close(self):
+                self._closing = True
+
+            def abort(self):
+                self._closing = True
+
+            def drain_all(self):
+                self._buffered = 0
+                if self._protocol_paused:
+                    self._protocol_paused = False
+                    self._protocol.resume_writing()
+
+        reader = asyncio.StreamReader(loop=loop)
+        proto = asyncio.StreamReaderProtocol(reader, loop=loop)
+        raw_c = RawMock(proto)
+        proto.connection_made(raw_c)
+        raw_c._protocol_paused = True
+        proto.pause_writing()
+
+        srv_proto = asyncio.Protocol()
+        raw_s = RawMock(srv_proto)
+        raw_s._buffered = 0
+
+        def deliver(target_raw, data):
+            p = target_raw._protocol
+            if hasattr(p, "get_buffer"):
+                buf = p.get_buffer(len(data))
+                buf[:len(data)] = data
+                p.buffer_updated(len(data))
+            else:
+                p.data_received(data)
+
+        raw_c._peer_deliver = lambda d: loop.call_soon(deliver, raw_s, d)
+        raw_s._peer_deliver = lambda d: loop.call_soon(deliver, raw_c, d)
+
+        tls_c, tls_s = await asyncio.wait_for(
+            asyncio.gather(
+                loop.start_tls(
+                    raw_c, proto, client_ctx,
+                    server_side=False, server_hostname="localhost",
+                ),
+                loop.start_tls(raw_s, srv_proto, server_ctx, server_side=True),
+            ),
+            3,
+        )
+        assert exc_seen == [], exc_seen
+        assert proto._paused is True
+        assert tls_c._protocol_paused is True
+        raw_c.drain_all()
+        await asyncio.sleep(0)
+        assert proto._paused is False
+        assert tls_c._protocol_paused is False
+        tls_c.abort()
+        tls_s.abort()
+
+    run(main_b4(), backend)
+
+    # L2-B4 (plain handshake): raw paused in (low, high] pauses app immediately after handshake.
+    async def main_b4_handshake():
+        loop = asyncio.get_running_loop()
+        p_events = []
+
+        class RawPaused(asyncio.Transport):
+            def __init__(self):
+                super().__init__()
+                self._protocol = None
+                self._low, self._high, self._buffered = 100, 400, 250
+                self._protocol_paused = True
+                self._closing = False
+                self._peer_deliver = None
+
+            def set_protocol(self, p):
+                self._protocol = p
+
+            def get_protocol(self):
+                return self._protocol
+
+            def get_write_buffer_limits(self):
+                return (self._low, self._high)
+
+            def get_write_buffer_size(self):
+                return self._buffered
+
+            def write(self, data):
+                self._peer_deliver(data)
+
+            def pause_reading(self):
+                pass
+
+            def resume_reading(self):
+                pass
+
+            def is_closing(self):
+                return self._closing
+
+            def close(self):
+                self._closing = True
+
+            def abort(self):
+                self._closing = True
+
+        class App(asyncio.Protocol):
+            def pause_writing(self):
+                p_events.append("pause")
+
+        raw_c, raw_s = RawPaused(), RawPaused()
+        raw_s._protocol_paused = False
+        raw_s._buffered = 0
+        wc, ws = loop.create_future(), loop.create_future()
+        tls_c = ringloop.tls.SSLTransport(
+            loop, App(), client_ctx, wc,
+            server_side=False, server_hostname="localhost",
+        )
+        tls_s = ringloop.tls.SSLTransport(loop, asyncio.Protocol(), server_ctx, ws, server_side=True)
+        raw_c.set_protocol(tls_c)
+        raw_s.set_protocol(tls_s)
+        raw_c._peer_deliver = lambda d: loop.call_soon(tls_s.data_received, d)
+        raw_s._peer_deliver = lambda d: loop.call_soon(tls_c.data_received, d)
+        tls_c.connection_made(raw_c)
+        tls_s.connection_made(raw_s)
+        await asyncio.wait_for(asyncio.gather(wc, ws), 3)
+        assert p_events == ["pause"]
+        assert tls_c._protocol_paused is True
+        tls_c.abort()
+        tls_s.abort()
+
+    run(main_b4_handshake(), backend)
+
+
+def test_l2_b5_unix_connect_eagain_does_not_succeed(backend, tmp_path):
+    """Full AF_UNIX listen backlog returns EAGAIN and must raise BlockingIOError."""
+    sock_path = str(tmp_path / "full.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    clients = []
+    try:
+        srv.bind(sock_path)
+        srv.listen(1)
+        for _ in range(32):
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.setblocking(False)
+            try:
+                c.connect(sock_path)
+                clients.append(c)
+            except BlockingIOError as exc:
+                c.close()
+                if exc.errno == _errno.EAGAIN:
+                    break
+        else:
+            pytest.skip("kernel did not return EAGAIN on AF_UNIX backlog")
+
+        async def main():
+            loop = asyncio.get_running_loop()
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.setblocking(False)
+            try:
+                with pytest.raises(BlockingIOError) as ei:
+                    await loop.sock_connect(s, sock_path)
+                assert ei.value.errno == _errno.EAGAIN
+            finally:
+                s.close()
+            with pytest.raises(BlockingIOError) as ei2:
+                await loop.create_unix_connection(asyncio.Protocol, sock_path)
+            assert ei2.value.errno == _errno.EAGAIN
+
+        run(main(), backend)
+    finally:
+        for c in clients:
+            c.close()
+        srv.close()
+
+
+def test_l2_b8_b10_half_init_cleanup_and_closed_sendfile_seek(backend):
+    """Failed transport init leaves caller fd open; closed sendfile file still restores protocol."""
+    loop = ringloop.new_event_loop(backend=backend)
+    r, w = os.pipe()
+    rf = os.fdopen(r, "rb", 0)
+    wf = os.fdopen(w, "wb", 0)
+    s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s1.setblocking(False)
+    s2.setblocking(False)
+    loop.close()
+    gc.collect()
+    try:
+        with warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                ringloop.extras.ReadPipeTransport(loop, rf, asyncio.Protocol())
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                ringloop.extras.WritePipeTransport(loop, wf, asyncio.Protocol())
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                ringloop.extras.DatagramTransport(loop, s1, asyncio.DatagramProtocol())
+            gc.collect()
+        assert not rf.closed and not wf.closed
+        assert s1.fileno() >= 0 and s1._io_refs == 0
+        assert not [x for x in ws if issubclass(x.category, ResourceWarning)]
+    finally:
+        rf.close()
+        wf.close()
+        s1.close()
+        s2.close()
+
+    # L2-B10: closing file during cancelled sendfile fallback still restores protocol & reading.
+    async def main_seek():
+        loop2 = asyncio.get_running_loop()
+        srv = await loop2.create_server(asyncio.Protocol, HOST, 0)
+        port = srv.sockets[0].getsockname()[1]
+        tr, proto = await loop2.create_connection(asyncio.Protocol, HOST, port)
+        bio = io.BytesIO(b"x" * (4 * 1024 * 1024))
+        task = loop2.create_task(loop2.sendfile(tr, bio, fallback=True))
+        await asyncio.sleep(0)
+        bio.close()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert tr.get_protocol() is proto
+        assert tr.is_reading() is True
+        tr.close()
+        srv.close()
+        await srv.wait_closed()
+
+    run(main_seek(), backend)

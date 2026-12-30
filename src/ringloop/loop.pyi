@@ -134,6 +134,7 @@ class Loop(LoopCore, asyncio.AbstractEventLoop):
         ssl_shutdown_timeout: float | None = None,
         happy_eyeballs_delay: float | None = None,
         interleave: int | None = None,
+        all_errors: bool = False,
     ) -> tuple[asyncio.Transport, _ProtocolT]: ...
     @overload
     async def create_connection(
@@ -153,6 +154,7 @@ class Loop(LoopCore, asyncio.AbstractEventLoop):
         ssl_shutdown_timeout: float | None = None,
         happy_eyeballs_delay: float | None = None,
         interleave: int | None = None,
+        all_errors: bool = False,
     ) -> tuple[asyncio.Transport, _ProtocolT]: ...
     async def create_unix_connection(
         self,
@@ -263,7 +265,7 @@ class Loop(LoopCore, asyncio.AbstractEventLoop):
         start_serving: bool = True,
         cleanup_socket: bool = True,
     ) -> Server: ...
-    async def create_datagram_endpoint(
+    async def create_datagram_endpoint(  # type: ignore[override]
         self,
         protocol_factory: Callable[[], _ProtocolT],
         local_addr: tuple[str, int] | str | None = None,
@@ -272,7 +274,6 @@ class Loop(LoopCore, asyncio.AbstractEventLoop):
         family: int = 0,
         proto: int = 0,
         flags: int = 0,
-        reuse_address: bool | None = None,
         reuse_port: bool | None = None,
         allow_broadcast: bool | None = None,
         sock: socket.socket | None = None,
@@ -312,5 +313,6 @@ class Loop(LoopCore, asyncio.AbstractEventLoop):
         bufsize: Literal[0] = 0,
         encoding: None = None,
         errors: None = None,
+        text: Literal[False] | None = None,
         **kwargs: Any,
     ) -> tuple[asyncio.SubprocessTransport, _ProtocolT]: ...

@@ -55,7 +55,7 @@ cdef class SSLTransport:
     cdef int _state
     cdef int _closing
     cdef int _app_paused
-    cdef bint _server_side
+    cdef bint _raw_paused
     cdef bint _call_connection_made
     cdef bint _app_made
     cdef bint _app_lost
@@ -91,7 +91,6 @@ cdef class SSLTransport:
         self._loop = loop
         self._core = (<LoopCore>loop)._core if isinstance(loop, LoopCore) else None
         self._waiter = waiter
-        self._server_side = server_side
         self._handshake_timeout = ht
         self._shutdown_timeout = st
         self._call_connection_made = call_connection_made
@@ -117,6 +116,7 @@ cdef class SSLTransport:
         self._defer_pause = False
         self._pause_deferred = False
         self._app_paused_writing = False
+        self._raw_paused = False
         self._backlog = None
         self._backlog_size = 0
         self._outgoing_snap = 0
@@ -170,6 +170,9 @@ cdef class SSLTransport:
             with cython.critical_section(self):
                 self._low = <Py_ssize_t>lims[0]
                 self._high = <Py_ssize_t>lims[1]
+        self._raw_paused = bool(getattr(transport, "_protocol_paused", False))
+        if not self._call_connection_made and self._raw_paused:
+            self._app_paused_writing = True
         if ll_load_int_relaxed(&self._closing):
             self._state = _TLS_CLOSED
             self._cancel_timer()
@@ -264,12 +267,10 @@ cdef class SSLTransport:
     def _protocol_paused(self):
         return bool(self._app_made and self._app_paused_writing)
 
-    cdef void _maybe_pause_writing(self) except *:
+    cdef void _pause_app_writing(self) except *:
         cdef object app
         if (self._state != _TLS_OPEN or ll_load_int_relaxed(&self._closing)
                 or self._app_paused_writing or not self._app_made or self._app_lost):
-            return
-        if self._total_buffered() <= self._high:
             return
         if self._defer_pause:
             self._pause_deferred = True
@@ -289,13 +290,29 @@ cdef class SSLTransport:
                     "protocol": app,
                 })
 
+    cdef void _maybe_pause_writing(self) except *:
+        if not self._app_paused_writing and self._total_buffered() > self._high:
+            self._pause_app_writing()
+
     cdef void _maybe_resume_writing(self) except *:
-        cdef object app
+        cdef object app, raw
+        cdef Py_ssize_t own
         if (self._state != _TLS_OPEN or ll_load_int_relaxed(&self._closing)
                 or not self._app_paused_writing or not self._app_made or self._app_lost):
             return
         if self._total_buffered() > self._low:
-            return
+            raw = self._raw
+            if raw is None or self._raw_paused or getattr(raw, "_protocol_paused", False):
+                return
+            own = self._outgoing.pending + self._backlog_size
+            if own > self._low:
+                return
+            if (type(raw) is Transport and not (<Transport>raw).closing
+                    and not (<Transport>raw).lost_scheduled and not (<Transport>raw).closed
+                    and (<Transport>raw)._buffered() > (<Transport>raw).low):
+                (<Transport>raw).proto_paused = True
+                self._raw_paused = True
+                return
         self._app_paused_writing = False
         app = self._app
         if app is not None:
@@ -312,38 +329,11 @@ cdef class SSLTransport:
                 })
 
     def pause_writing(self):
-        cdef object app
-        if (self._state != _TLS_OPEN or ll_load_int_relaxed(&self._closing)
-                or self._app_paused_writing or not self._app_made or self._app_lost):
-            return
-        if self._defer_pause:
-            self._pause_deferred = True
-            return
-        self._app_paused_writing = True
-        app = self._app
-        if app is not None:
-            try:
-                app.pause_writing()
-            except (SystemExit, KeyboardInterrupt):
-                raise
-            except BaseException as exc:
-                self._loop.call_exception_handler({
-                    "message": "protocol.pause_writing() failed",
-                    "exception": exc,
-                    "transport": self,
-                    "protocol": app,
-                })
-
-    cdef void _finish_deferred_pause(self) except *:
-        cdef bint deferred = self._pause_deferred
-        self._defer_pause = False
-        self._pause_deferred = False
-        if (deferred and self._state == _TLS_OPEN and not ll_load_int_relaxed(&self._closing)
-                and not self._app_paused_writing and self._app_made and not self._app_lost
-                and (self._total_buffered() > self._high or getattr(self._raw, "_protocol_paused", False))):
-            self.pause_writing()
+        self._raw_paused = True
+        self._pause_app_writing()
 
     def resume_writing(self):
+        self._raw_paused = False
         self._own_output = 0
         if self._own_held:
             self._own_held = False
@@ -394,8 +384,11 @@ cdef class SSLTransport:
                 return
         # If the raw transport already paused while handshake bytes were sent,
         # sync the application protocol's write backpressure state.
-        if self._raw is not None and getattr(self._raw, "_protocol_paused", False):
-            self._maybe_pause_writing()
+        if self._raw is not None:
+            if self._raw_paused or getattr(self._raw, "_protocol_paused", False):
+                self._pause_app_writing()
+            elif self._app_paused_writing:
+                self._maybe_resume_writing()
         waiter = self._waiter
         self._waiter = None
         if waiter is not None:
@@ -497,8 +490,7 @@ cdef class SSLTransport:
                     if type(buf) is bytearray:
                         size = PyByteArray_GET_SIZE(buf)
                     else:
-                        if PyObject_GetBuffer(buf, &view, PyBUF_WRITABLE) < 0:
-                            raise
+                        PyObject_GetBuffer(buf, &view, PyBUF_WRITABLE)
                         size = view.len
                         PyBuffer_Release(&view)
                         if ll_load_int_relaxed(&self._app_paused) or self._state != _TLS_OPEN:
@@ -519,9 +511,6 @@ cdef class SSLTransport:
                         eof = True
                         break
                     except ssl.SSLError as exc:
-                        self._sync_outgoing()
-                        if self._outgoing.pending:
-                            self._flush()
                         self._fatal_error(exc, "Fatal error on SSL protocol")
                         return
                     if self._state != _TLS_OPEN or self._app is not app_before:
@@ -532,9 +521,9 @@ cdef class SSLTransport:
                     buffer_updated(n)
                     if ll_load_int_relaxed(&self._app_paused) or self._state != _TLS_OPEN:
                         break
-                    if not incoming.pending and not sslobj.pending():
-                        break
                     if self._app is not app_before:
+                        if not incoming.pending and not sslobj.pending():
+                            break
                         # buffer_updated() handed the connection to another
                         # protocol: the rest is its input. A loop, because the
                         # peer decides how often that happens in one read.
@@ -542,91 +531,72 @@ cdef class SSLTransport:
                             return self._read_app()  # not buffered: takes all of it
                         get_buffer = self._app_get_buffer
                         buffer_updated = self._app_buffer_updated
-            elif core is not None:
-                # Decrypt into a reusable per-Core scratch buffer so small
-                # records skip per-read 16 KiB alloc+shrink and bulk streams
-                # avoid per-record bytes allocations + b"".join().
-                tbuf = core.tls_buf
-                if tbuf is None:
-                    tbuf = bytearray(_TLS_SCRATCH_SIZE)
-                    core.tls_buf = tbuf
-                    core.tls_mv = memoryview(tbuf)
-                tmv = core.tls_mv
-                cap = PyByteArray_GET_SIZE(tbuf)
-                off = 0
-                try:
-                    while True:
-                        if not incoming.pending and not sslobj.pending():
-                            break
-                        if off == cap:
-                            chunk = PyBytes_FromStringAndSize(PyByteArray_AS_STRING(tbuf), off)
-                            if first is None:
-                                first = chunk
-                            elif rest is None:
-                                rest = [first, chunk]
-                            else:
-                                rest.append(chunk)
-                            off = 0
-                        n = sslobj.read(cap - off, tbuf if off == 0 else tmv[off:])
-                        if n == 0:
-                            eof = True
-                            break
-                        off += n
-                        if not incoming.pending and not sslobj.pending():
-                            break
-                except _TLS_WANT:
-                    pass
-                except ssl.SSLZeroReturnError:
-                    eof = True
-                except ssl.SSLError as exc:
-                    ssl_err = exc
-                if off > 0:
-                    chunk = PyBytes_FromStringAndSize(PyByteArray_AS_STRING(tbuf), off)
-                    if first is None:
-                        first = chunk
-                    elif rest is None:
-                        rest = [first, chunk]
-                    else:
-                        rest.append(chunk)
-                if rest is not None:
-                    if self._app_data_received is not None:
-                        self._app_data_received(b"".join(rest))
-                    else:
-                        self._app.data_received(b"".join(rest))
-                elif first is not None:
-                    if self._app_data_received is not None:
-                        self._app_data_received(first)
-                    else:
-                        self._app.data_received(first)
-                if ssl_err is not None:
-                    self._sync_outgoing()
-                    if self._outgoing.pending:
-                        self._flush()
-                    self._fatal_error(ssl_err, "Fatal error on SSL protocol")
-                    return
             else:
-                try:
-                    while True:
-                        if not incoming.pending and not sslobj.pending():
-                            break
-                        chunk = sslobj.read(_TLS_READ_SIZE)
-                        if not chunk:
-                            eof = True
-                            break
+                if core is not None:
+                    # Decrypt into a reusable per-Core scratch buffer so small
+                    # records skip per-read 16 KiB alloc+shrink and bulk streams
+                    # avoid per-record bytes allocations + b"".join().
+                    tbuf = core.tls_buf
+                    if tbuf is None:
+                        tbuf = bytearray(_TLS_SCRATCH_SIZE)
+                        core.tls_buf = tbuf
+                        core.tls_mv = memoryview(tbuf)
+                    tmv = core.tls_mv
+                    cap = PyByteArray_GET_SIZE(tbuf)
+                    off = 0
+                    try:
+                        while True:
+                            if not incoming.pending and not sslobj.pending():
+                                break
+                            if off == cap:
+                                chunk = PyBytes_FromStringAndSize(PyByteArray_AS_STRING(tbuf), off)
+                                if first is None:
+                                    first = chunk
+                                elif rest is None:
+                                    rest = [first, chunk]
+                                else:
+                                    rest.append(chunk)
+                                off = 0
+                            n = sslobj.read(cap - off, tbuf if off == 0 else tmv[off:])
+                            if n == 0:
+                                eof = True
+                                break
+                            off += n
+                    except _TLS_WANT:
+                        pass
+                    except ssl.SSLZeroReturnError:
+                        eof = True
+                    except ssl.SSLError as exc:
+                        ssl_err = exc
+                    if off > 0:
+                        chunk = PyBytes_FromStringAndSize(PyByteArray_AS_STRING(tbuf), off)
                         if first is None:
                             first = chunk
                         elif rest is None:
                             rest = [first, chunk]
                         else:
                             rest.append(chunk)
-                        if not incoming.pending and not sslobj.pending():
-                            break
-                except _TLS_WANT:
-                    pass
-                except ssl.SSLZeroReturnError:
-                    eof = True
-                except ssl.SSLError as exc:
-                    ssl_err = exc
+                else:
+                    try:
+                        while True:
+                            if not incoming.pending and not sslobj.pending():
+                                break
+                            chunk = sslobj.read(_TLS_READ_SIZE)
+                            if not chunk:
+                                eof = True
+                                break
+                            if first is None:
+                                first = chunk
+                            elif rest is None:
+                                rest = [first, chunk]
+                            else:
+                                rest.append(chunk)
+                    except _TLS_WANT:
+                        pass
+                    except ssl.SSLZeroReturnError:
+                        eof = True
+                    except ssl.SSLError as exc:
+                        ssl_err = exc
                 if rest is not None:
                     if self._app_data_received is not None:
                         self._app_data_received(b"".join(rest))
@@ -638,9 +608,6 @@ cdef class SSLTransport:
                     else:
                         self._app.data_received(first)
                 if ssl_err is not None:
-                    self._sync_outgoing()
-                    if self._outgoing.pending:
-                        self._flush()
                     self._fatal_error(ssl_err, "Fatal error on SSL protocol")
                     return
         except (SystemExit, KeyboardInterrupt):
@@ -783,7 +750,7 @@ cdef class SSLTransport:
         cdef object raw_view = None, view = None, sub = None
         cdef bytes rem_bytes, want_rem = None
         cdef bint is_mv = False, prev_defer = False, own_mv = False, finish_pause = False
-        cdef bint chunked = False, need_flush = False
+        cdef bint chunked = False, need_flush = False, deferred = False
         cdef object fatal_exc = None
         if self._backlog is not None:
             self._queue_backlog(bytes(data))
@@ -1005,7 +972,11 @@ cdef class SSLTransport:
                 elif need_flush:
                     self._flush()
                 if finish_pause:
-                    self._finish_deferred_pause()
+                    deferred = self._pause_deferred
+                    self._defer_pause = False
+                    self._pause_deferred = False
+                    if deferred and (self._total_buffered() > self._high or self._raw_paused or getattr(self._raw, "_protocol_paused", False)):
+                        self._pause_app_writing()
             return
         self._flush()
 
@@ -1120,7 +1091,10 @@ cdef class SSLTransport:
         is_closing = getattr(raw, "is_closing", None)
         return bool(is_closing()) if is_closing is not None else False
 
-    cdef inline bint _is_closing_c(self) except -1:
+    def _is_own_closing(self):
+        return bool(ll_load_int_relaxed(&self._closing))
+
+    def is_closing(self):
         cdef object raw, is_closing
         if ll_load_int_relaxed(&self._closing):
             return True
@@ -1132,12 +1106,6 @@ cdef class SSLTransport:
             return bool(ll_load_int_relaxed(&(<Transport>raw).closing))
         is_closing = getattr(raw, "is_closing", None)
         return bool(is_closing()) if is_closing is not None else False
-
-    def _is_own_closing(self):
-        return bool(ll_load_int_relaxed(&self._closing))
-
-    def is_closing(self):
-        return bool(self._is_closing_c())
 
     cdef void _close_owned(self) except *:
         cdef object raw
@@ -1168,15 +1136,12 @@ cdef class SSLTransport:
 
     def close(self):
         cdef Core core = self._core
-        if core is not None:
-            core.run_owned_or_schedule(self._close_owned_cb)
-        else:
-            self._close_owned()
-
-    def _close_owned_cb(self):
+        if core is not None and not owned(core):
+            return core.run_owned_or_schedule(self.close)
         self._close_owned()
 
     cdef void _do_shutdown(self) except *:
+        cdef bint want_more = False
         try:
             while self._sslobj.read(_TLS_READ_SIZE):
                 pass
@@ -1196,12 +1161,7 @@ cdef class SSLTransport:
         try:
             self._sslobj.unwrap()
         except _TLS_WANT:
-            self._sync_outgoing()
-            if self._outgoing.pending:
-                self._flush_own()
-            if self._eof_seen or self._eof_pending or self._raw is None:
-                self._finish_shutdown()
-            return
+            want_more = True
         except (SystemExit, KeyboardInterrupt):
             raise
         except BaseException:
@@ -1209,10 +1169,7 @@ cdef class SSLTransport:
         self._sync_outgoing()
         if self._outgoing.pending:
             self._flush_own()
-        self._finish_shutdown()
-
-    cdef void _finish_shutdown(self) except *:
-        if self._raw is not None:
+        if not (want_more and not self._eof_seen and not self._eof_pending) and self._raw is not None:
             self._raw.close()
 
     def _shutdown_timed_out(self):
@@ -1227,18 +1184,12 @@ cdef class SSLTransport:
 
     def abort(self):
         cdef Core core = self._core
-        if core is not None:
-            core.run_owned_or_schedule(self._abort_owned_cb)
-        else:
-            self._force_close(None)
+        if core is not None and not owned(core):
+            return core.run_owned_or_schedule(self.abort)
+        self._force_close_c(None)
 
-    def _abort_owned_cb(self):
-        self._force_close(None)
-
-    def _force_close(self, exc):
+    cdef void _force_close_c(self, object exc) except *:
         cdef object raw
-        if self._core is not None and not owned(self._core):
-            return self._core._claimed_call(SSLTransport._force_close, (self, exc))
         ll_store_int_relaxed(&self._closing, 1)
         self._state = _TLS_CLOSED
         self._backlog = None
@@ -1252,8 +1203,12 @@ cdef class SSLTransport:
         else:
             raw.abort()
 
+    def _force_close(self, exc):
+        if self._core is not None and not owned(self._core):
+            return self._core._claimed_call(SSLTransport._force_close, (self, exc))
+        self._force_close_c(exc)
+
     cdef void _fatal_error(self, object exc, object message) except *:
-        cdef object raw
         if not isinstance(exc, OSError):
             self._loop.call_exception_handler({
                 "message": message,
@@ -1261,18 +1216,7 @@ cdef class SSLTransport:
                 "transport": self,
                 "protocol": self._app,
             })
-        ll_store_int_relaxed(&self._closing, 1)
-        self._state = _TLS_CLOSED
-        self._backlog = None
-        ll_store_ssize_relaxed(&self._backlog_size, 0)
-        self._cancel_timer()
-        raw = self._raw
-        if raw is None:
-            self._close_exc = exc
-        elif hasattr(raw, "_force_close"):
-            raw._force_close(exc)
-        else:
-            raw.abort()
+        self._force_close_c(exc)
 
     # -- info ----------------------------------------------------------------
 

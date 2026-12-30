@@ -31,15 +31,15 @@ from asyncio.trsock import TransportSocket
 from typing import Any
 
 from ._core import LoopCore, numeric_addrinfo
-from .extras import ExtrasMixin
+from .extras import ExtrasMixin, _set_waiter
 from .tls import SSLTransport
 
 logger = logging.getLogger("asyncio")
 
 _DEBUG_STACK_DEPTH = 10
-# What connect() on a non-blocking socket answers while it is under way (the
-# errnos of BlockingIOError and InterruptedError).
-_CONNECTING = frozenset((errno.EINPROGRESS, errno.EAGAIN, errno.EALREADY, errno.EINTR))
+# What connect() on a non-blocking socket answers while it is under way.
+# (EAGAIN on Linux connect() means the connection was NOT started, e.g. full AF_UNIX backlog.)
+_CONNECTING = frozenset((errno.EINPROGRESS, errno.EALREADY, errno.EINTR))
 _orphaned_wakeup_sockets: list[socket.socket] = []  # see Loop._close_signal_socket
 
 # Every loop of the process, for the fork hook below. Plain weakrefs (no
@@ -104,14 +104,6 @@ if hasattr(os, "register_at_fork"):
         after_in_parent=_after_fork_in_parent,
         after_in_child=_after_fork_in_child,
     )
-
-
-def _stop_when_done(fut):
-    if not fut.cancelled():
-        exc = fut.exception()
-        if isinstance(exc, (SystemExit, KeyboardInterrupt)):
-            return
-    fut.get_loop().stop()
 
 
 def _noop_signal_handler(signum, frame):
@@ -324,7 +316,6 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         # As asyncio: `python -X dev` and PYTHONASYNCIODEBUG switch debug mode on.
         self._debug = sys.flags.dev_mode or (
             not sys.flags.ignore_environment and bool(os.environ.get("PYTHONASYNCIODEBUG")))
-        _register_loop(self)
         self._exception_handler = None
         self._default_executor = None
         self._executor_shutdown_called = False
@@ -336,6 +327,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         self._signal_rsock = None
         self._signal_wsock = None
         self._signal_wakeup_set = False
+        _register_loop(self)
 
     def _after_fork(self, *, lock_held=False):
         """In a forked child (see Core._abandon): this loop is closed here.
@@ -427,8 +419,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         def stop_when_done(fut):
             # Called after this run has ended if it was interrupted (Ctrl-C) or
             # stopped just as the future completed: the next run goes on.
-            if running:
-                _stop_when_done(fut)
+            if not running:
+                return
+            if not fut.cancelled() and isinstance(fut.exception(), (SystemExit, KeyboardInterrupt)):
+                return
+            self.stop()
 
         future.add_done_callback(stop_when_done)
         try:
@@ -613,21 +608,24 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             return
         future = self.create_future()
 
+        def finish(exc=None):
+            if not future.done():
+                if exc is None:
+                    future.set_result(None)
+                else:
+                    future.set_exception(exc)
+
         def work():
+            exc = None
             try:
                 executor.shutdown(wait=True)
-            except Exception as exc:
-                if not self.is_closed():
-                    try:
-                        self.call_soon_threadsafe(_set_exception, future, exc)
-                    except RuntimeError:
-                        pass
-            else:
-                if not self.is_closed():
-                    try:
-                        self.call_soon_threadsafe(_set_result, future, None)
-                    except RuntimeError:
-                        pass
+            except Exception as e:
+                exc = e
+            if not self.is_closed():
+                try:
+                    self.call_soon_threadsafe(finish, exc)
+                except RuntimeError:
+                    pass
 
         thread = threading.Thread(target=work)
         thread.start()
@@ -808,13 +806,22 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         else:
             self.remove_reader(fd)
 
-    async def sock_recv(self, sock, n):
+    async def _wait_writable(self, fd):
+        future = self.create_future()
+        self.add_writer(fd, _set_waiter, future)
+        handle = self._core._watch_handle(fd, 1)
+        try:
+            await future
+        finally:
+            self._unwatch(fd, True, handle)
+
+    async def sock_recv(self, sock, nbytes):
         if type(sock) is not socket.socket:
             _check_not_ssl_socket(sock)
         if self._debug and sock.gettimeout() != 0:
             raise ValueError("the socket must be non-blocking")
         try:
-            return sock.recv(n)
+            return sock.recv(nbytes)
         except (BlockingIOError, InterruptedError):
             pass
         future = self.create_future()
@@ -824,7 +831,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             if future.done():
                 return
             try:
-                result = sock.recv(n)
+                result = sock.recv(nbytes)
             except (BlockingIOError, InterruptedError):
                 return
             except (SystemExit, KeyboardInterrupt):
@@ -980,16 +987,6 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
 
     # -- transports ----------------------------------------------------------
 
-    def _make_tls_transport(self, sock, protocol, sslcontext, waiter=None, *,
-                            server_side=False, server_hostname=None, extra=None,
-                            server=None, handshake_timeout=None, shutdown_timeout=None,
-                            passed=True):
-        tls = SSLTransport(
-            self, protocol, sslcontext, waiter, server_side, server_hostname,
-            handshake_timeout, shutdown_timeout)
-        self._core.make_transport(sock, tls, None, extra, server, passed)
-        return tls
-
     async def _transport_for(self, sock, protocol_factory, ssl, server_hostname,
                              handshake_timeout, shutdown_timeout, *, server_side=False, passed=True):
         if passed:
@@ -1005,11 +1002,10 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
                         sslcontext.check_hostname = False  # as asyncio: "" means no name check
                 else:
                     sslcontext = ssl
-                transport = self._make_tls_transport(
-                    sock, protocol, sslcontext, waiter, server_side=server_side,
-                    server_hostname=server_hostname,
-                    handshake_timeout=handshake_timeout, shutdown_timeout=shutdown_timeout,
-                    passed=passed)
+                transport = SSLTransport(
+                    self, protocol, sslcontext, waiter, server_side, server_hostname,
+                    handshake_timeout, shutdown_timeout)
+                self._core.make_transport(sock, transport, None, None, None, passed)
             else:
                 transport = self._core.make_transport(sock, protocol, waiter, None, None, passed)
         except BaseException:
@@ -1192,19 +1188,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             # (TCP_NODELAY is set by Core.make_transport.)
             err = sock.connect_ex(address)
             if err in _CONNECTING:
-                future = self.create_future()
-                fd = sock.fileno()
-
-                def writable():
-                    if not future.done():
-                        future.set_result(None)
-
-                self.add_writer(fd, writable)
-                handle = self._core._watch_handle(fd, 1)
-                try:
-                    await future
-                finally:
-                    self._unwatch(fd, True, handle)
+                await self._wait_writable(sock.fileno())
                 err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 if err:
                     raise OSError(err, f"Connect call failed {address}")
@@ -1268,8 +1252,6 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             family=socket.AF_UNSPEC, flags=socket.AI_PASSIVE, sock=None, backlog=100,
             ssl=None, reuse_address=None, reuse_port=None, keep_alive=None,
             ssl_handshake_timeout=None, ssl_shutdown_timeout=None, start_serving=True):
-        if isinstance(ssl, bool):
-            raise TypeError("ssl argument must be an SSLContext or None")
         _check_ssl_args(ssl, ssl_handshake_timeout, ssl_shutdown_timeout)
         if host is not None or port is not None:
             if sock is not None:
@@ -1344,8 +1326,6 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             self, protocol_factory, path=None, *, sock=None, backlog=100, ssl=None,
             ssl_handshake_timeout=None, ssl_shutdown_timeout=None,
             start_serving=True, cleanup_socket=True):
-        if isinstance(ssl, bool):
-            raise TypeError("ssl argument must be an SSLContext or None")
         _check_ssl_args(ssl, ssl_handshake_timeout, ssl_shutdown_timeout)
         if path is not None:
             if sock is not None:
@@ -1396,13 +1376,3 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         if path is None and cleanup_socket:
             server._remember_unix_path(sock)
         return server
-
-
-def _set_result(future, result):
-    if not future.done():
-        future.set_result(result)
-
-
-def _set_exception(future, exc):
-    if not future.done():
-        future.set_exception(exc)
