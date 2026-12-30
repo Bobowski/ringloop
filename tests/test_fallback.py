@@ -214,7 +214,10 @@ def test_simulated_non_linux_fallback_and_cli_and_plugin(fake_platform, tmp_path
 
 def test_run_invalid_backend_no_runtime_warning():
     src = os.path.dirname(os.path.dirname(ringloop.__file__))
-    for env_override, arg in (({}, "bogus"), ({"RINGLOOP_BACKEND": "bogus"}, None)):
+    cases = [({}, "bogus")]
+    if ringloop.NATIVE:
+        cases.append(({"RINGLOOP_BACKEND": "bogus"}, None))
+    for env_override, arg in cases:
         env = {**os.environ, "PYTHONPATH": src}
         env.pop("RINGLOOP_BACKEND", None)
         env.update(env_override)

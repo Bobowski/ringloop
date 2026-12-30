@@ -7,6 +7,7 @@ import logging
 import os
 import socket
 import ssl
+import sys
 import warnings
 
 import pytest
@@ -56,6 +57,9 @@ def test_p3_loop_rejects_non_string_and_falsy_backends():
 
 
 def test_p5_add_reader_writer_return_none_and_bad_fileobj_raises_value_error(loop_kind):
+    if loop_kind == "asyncio" and sys.platform == "win32":
+        pytest.skip("Windows ProactorEventLoop does not implement add_reader/remove_reader")
+
     class BadFileno:
         def fileno(self):
             return "not-an-int"
@@ -210,6 +214,8 @@ def test_p10_transport_write_type_checks_match_asyncio(loop_kind, tls):
 
 
 def test_l1_b4_closed_loop_reader_writer_parity(loop_kind):
+    if loop_kind == "asyncio" and sys.platform == "win32":
+        pytest.skip("Windows ProactorEventLoop does not implement add_reader/remove_reader")
     loop = _make_loop(loop_kind)
     s1, s2 = socket.socketpair()
     s1.setblocking(False)

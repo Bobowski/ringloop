@@ -2144,6 +2144,7 @@ def test_h11_sock_sendall_and_recv_edge_cases(backend):
     run(main(), backend)
 
 
+@pytest.mark.skipif(not ringloop.NATIVE, reason="native extension only")
 def test_l1_b1_ll_submit_all_with_spilled_sqes():
     """ll_submit_all() must unspill before submitting when sq_pending == 0."""
     from ringloop._core import uring_probe
