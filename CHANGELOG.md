@@ -6,6 +6,19 @@ The versions follow semantic versioning. The public interface is what
 `python -m ringloop` and `ringloop.pytest_plugin`. Everything else,
 `ringloop._core` included, can change in any release.
 
+## 1.2.3
+
+Fixes:
+
+- C layer (`ll_uring.h`): fixed `ll_submit_all()` dropping spilled SQEs when the submission queue fills mid-drain, added `RINGLOOP_EPOLL_PWAIT2=0` for strict seccomp policies that kill `epoll_pwait2`, and tightened spill-buffer and accept/cancel edge cases.
+- `Core` and `LoopCore` (`_core.pyx`): isolated `contextvars` across CQE completions and when an accept handler closes its server, prevented cross-thread `close()` from leaking accepted descriptors, cancelled in-flight `recv` on `pause_reading()` across turns, stopped aborted sends from requeuing, resumed writing at the low-water mark after partial sends, rejected bare `LoopCore._run_turns()`, released pool and scratch buffers on `close()`, stopped `pause_reading()` after `loop.close()` from pinning transports in `pending_pauses`, and aligned `Handle`/`TimerHandle` `isinstance()`/ordering checks and closed-loop `add_reader`/`add_writer` behaviour with `asyncio`.
+- TLS (`_tls.pxi`): prevented shutdown hangs when EOF is pending, reflected raw transport resets in `is_closing()` and rejected `sendfile()` accordingly, preserved `pause_writing()`/`resume_writing()` invariants across handshakes, `_retry_backlog()`, and `start_tls()` transitions (including pre-`connection_made()` drain and pause), guarded re-entrant protocol/buffer hooks and large `bytearray` writes, safely handled `close()` after `loop.close()`, logged warnings when `eof_received()` returns `True` instead of invoking the exception handler, and aligned `write()`/`writelines()` type validation with `asyncio`.
+- Python API, extras, typing, and cross-platform parity (`__init__.py`, `__main__.py`, `loop.py`, `loop.pyi`, `extras.py`, `pytest_plugin.py`): added full PEP 561 stubs in `loop.pyi` (`mypy --strict` clean on Linux, macOS, and Windows), skipped `io_uring` probing in `python -m ringloop` when `RINGLOOP_BACKEND=epoll` and exited cleanly on invalid backends, closed unawaited coroutines when `ringloop.run()` fails on an invalid backend, fixed `sock_recv(..., nbytes=...)` keyword parity and dynamic method lookup on retry in `_sock_io`, fixed `create_unix_connection()` `EAGAIN` handling and early `ssl` validation, closed winning sockets on Happy Eyeballs cancellation, pruned cancelled `Server.wait_closed()` waiters, rejected `ssl=True` in `connect_accepted_socket()`, hardened `ReadPipeTransport`/`WritePipeTransport`/`DatagramTransport`/`ProcessTransport` teardown on closed loops and partial initialization, validated datagram addresses and memoryviews, and added Python 3.16 policy-removal fallback in `pytest_plugin.py`.
+
+Speed:
+
+- Skipped `PyContext_Enter`/`PyContext_Exit` on non-callback CQEs, specialized `sock_recv()` and `sock_sendall()` with a single writer registration across large buffers, simplified `Transport.writelines()` to a single pass, streamlined `Core._take()` and `_after_write()`, cached peer addresses in `DatagramIO`, and removed redundant internal wrappers (deleting `_owner.py`).
+
 ## 1.2.2
 
 Fixes:
