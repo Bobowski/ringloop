@@ -12,6 +12,7 @@ developer's Mac and on the Linux server; `ringloop.NATIVE` says which it is.
 """
 
 import asyncio
+import inspect
 import sys
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -69,8 +70,15 @@ def new_event_loop(*, backend: str | None = None) -> asyncio.AbstractEventLoop:
 
 def run(main: Coroutine[Any, Any, _T], *, debug: bool | None = None, backend: str | None = None) -> _T:
     """`asyncio.run` on a ringloop loop."""
-    factory = new_event_loop if backend is None else (lambda: new_event_loop(backend=backend))
-    return asyncio.run(main, debug=debug, loop_factory=factory)
+    def _factory() -> asyncio.AbstractEventLoop:
+        try:
+            return new_event_loop(backend=backend)
+        except BaseException:
+            if inspect.iscoroutine(main) and inspect.getcoroutinestate(main) == inspect.CORO_CREATED:
+                main.close()
+            raise
+
+    return asyncio.run(main, debug=debug, loop_factory=_factory)
 
 
 def install() -> None:

@@ -1301,7 +1301,8 @@ class ExtrasMixin:
 
     async def _wait_writable(self, fd):
         future = self.create_future()
-        handle = self.add_writer(fd, _set_waiter, future)
+        self.add_writer(fd, _set_waiter, future)
+        handle = self._core._watch_handle(fd, 1)
         try:
             await future
         finally:

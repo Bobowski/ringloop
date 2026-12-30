@@ -1405,10 +1405,10 @@ cdef class Transport:
         cdef bint did_direct = False, need_after = False
         if not owned(self.core):
             return self.core._claimed_call(Transport.write, (self, data))
-        if self._write_refused():
-            return
-        self.wgen += 1
         if PyBytes_CheckExact(data):
+            if self._write_refused():
+                return
+            self.wgen += 1
             n = PyBytes_GET_SIZE(data)
             if n == 0:
                 return
@@ -1425,6 +1425,13 @@ cdef class Transport:
             finally:
                 self._after_write()
             return
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                f"data argument must be a bytes-like object, not {type(data).__name__!r}"
+            )
+        if self._write_refused():
+            return
+        self.wgen += 1
         PyObject_GetBuffer(data, &view, PyBUF_SIMPLE)
         try:
             if not self._write_refused() and view.len > 0:
@@ -2990,9 +2997,10 @@ cdef class Core:
         self.pending_pauses = []
         self.live = set()
         self.fds_high = {}
-        self.want = backend or os.environ.get("RINGLOOP_BACKEND") or "auto"
-        if self.want not in ("auto", "uring", "epoll"):
-            raise ValueError(f"unknown ringloop backend {self.want!r}")
+        cdef object want = (os.environ.get("RINGLOOP_BACKEND") or "auto") if (backend is None or backend == "") else backend
+        if not isinstance(want, str) or want not in ("auto", "uring", "epoll"):
+            raise ValueError(f"unknown ringloop backend {want!r} (expected 'uring', 'epoll', or 'auto')")
+        self.want = <str>want
         self.epfd = epoll_create1(EPOLL_CLOEXEC)
         if self.epfd < 0:
             raise os_error(errno)
@@ -3072,6 +3080,8 @@ cdef class Core:
         cdef int rc
         if self.ready:
             return 0
+        if self.closed:
+            raise RuntimeError("Event loop is closed")
         if self.want != "epoll":
             rc = ll_ring_init(&self.ring, RING_ENTRIES, RECV_BUFS, RECV_BUF_SIZE)
             if rc == 0:
@@ -3371,6 +3381,9 @@ cdef class Core:
         if self.ring.fd >= 0:
             ll_ring_close(&self.ring)
         self._forget_everything()
+        if not ll_load_int(&self.ready):
+            self.uring = (self.want == "uring")
+            ll_store_int(&self.ready, 1)
 
     cdef void _close_reap(self, int *inflight_ops) noexcept:
         """Closing on the ring's thread: close any last-moment accepted fds
@@ -3430,6 +3443,9 @@ cdef class Core:
         self.watch.clear()
         self.tls_mv = None
         self.tls_buf = None
+        if not ll_load_int(&self.ready):
+            self.uring = (self.want == "uring")
+            ll_store_int(&self.ready, 1)
         if self.epfd >= 0:
             c_close(self.epfd)
             self.epfd = -1
@@ -3482,6 +3498,9 @@ cdef class Core:
         self.watch = {}
         self.tls_mv = None
         self.tls_buf = None
+        if not ll_load_int(&self.ready):
+            self.uring = (self.want == "uring")
+            ll_store_int(&self.ready, 1)
 
     # -- add_reader / add_writer ----------------------------------------------
 
@@ -3521,6 +3540,10 @@ cdef class Core:
             if errno == EEXIST and epoll_ctl(self.epfd, EPOLL_CTL_MOD, fd, &ev) == 0:
                 return 0
             raise os_error(errno)
+
+    def _watch_handle(self, int fd, int slot):
+        ent = self.watch.get(fd)
+        return ent[slot] if ent is not None else None
 
     cdef _watch_add(self, int fd, int slot, Handle handle):
         cdef list ent = self.watch.get(fd)
@@ -4153,13 +4176,43 @@ def _format_handle(Handle h):
     return repr(h)
 
 
+class _HandleClass(asyncio.Handle):
+    """Presented as `Handle.__class__` so `isinstance(h, asyncio.Handle)` is True."""
+
+    __slots__ = ()
+
+    def __init__(self, *args, **kwargs):
+        raise TypeError("ringloop handles are created by the event loop")
+
+
+_HandleClass.__name__ = _HandleClass.__qualname__ = "Handle"
+_HandleClass.__module__ = "ringloop._core"
+
+
+class _TimerHandleClass(asyncio.TimerHandle):
+    """Presented as `TimerHandle.__class__` so `isinstance(th, asyncio.TimerHandle)` is True."""
+
+    __slots__ = ()
+
+    def __init__(self, *args, **kwargs):
+        raise TypeError("ringloop handles are created by the event loop")
+
+
+_TimerHandleClass.__name__ = _TimerHandleClass.__qualname__ = "TimerHandle"
+_TimerHandleClass.__module__ = "ringloop._core"
+
+
 @cython.freelist(512)
 cdef class Handle:
-    """What `call_soon`, `add_reader` and `add_writer` return.
+    """What `call_soon` and `call_soon_threadsafe` return.
 
     The underscore attributes mirror `asyncio.Handle` for tools that look at
     them; they are read-only because the loop runs handles without checking
     them again. `cancel()` may be called from any thread."""
+
+    @property
+    def __class__(self):
+        return _HandleClass
 
     cdef object __weakref__
     cdef object callback        # cleared by cancel(): read under the handle's critical section
@@ -4289,9 +4342,13 @@ cdef class Handle:
 cdef class TimerHandle(Handle):
     """What `call_later` and `call_at` return."""
 
-    cdef double _when
+    cdef readonly double _when
     cdef uint64_t seq           # order among timers due at the same time
     cdef Py_ssize_t heap_pos    # 1-based index in LoopCore.timers (0 = not in heap)
+
+    @property
+    def __class__(self):
+        return _TimerHandleClass
 
     def when(self):
         return self._when
@@ -4324,27 +4381,65 @@ cdef class TimerHandle(Handle):
         return hash(self._when)
 
     def __lt__(self, other):
-        if isinstance(other, TimerHandle):
+        if type(other) is TimerHandle:
             return self._when < (<TimerHandle>other)._when
+        if isinstance(other, asyncio.TimerHandle):
+            return self._when < other._when
         return NotImplemented
 
     def __le__(self, other):
-        if isinstance(other, TimerHandle):
-            return self._when <= (<TimerHandle>other)._when
+        if type(other) is TimerHandle:
+            return self._when < (<TimerHandle>other)._when or self.__eq__(other)
+        if isinstance(other, asyncio.TimerHandle):
+            return self._when < other._when or self.__eq__(other)
         return NotImplemented
 
     def __gt__(self, other):
-        if isinstance(other, TimerHandle):
+        if type(other) is TimerHandle:
             return self._when > (<TimerHandle>other)._when
+        if isinstance(other, asyncio.TimerHandle):
+            return self._when > other._when
         return NotImplemented
 
     def __ge__(self, other):
-        if isinstance(other, TimerHandle):
-            return self._when >= (<TimerHandle>other)._when
+        if type(other) is TimerHandle:
+            return self._when > (<TimerHandle>other)._when or self.__eq__(other)
+        if isinstance(other, asyncio.TimerHandle):
+            return self._when > other._when or self.__eq__(other)
         return NotImplemented
 
     def __eq__(self, other):
-        return self is other
+        cdef object cb1, cb2
+        cdef tuple args1, args2
+        cdef bint c1, c2
+        cdef double w1, w2
+        cdef TimerHandle o
+        if self is other:
+            return True
+        if type(other) is TimerHandle:
+            o = <TimerHandle>other
+            w1 = self._when
+            w2 = o._when
+            if w1 != w2:
+                return False
+            with cython.critical_section(self):
+                cb1 = self.callback
+                args1 = self.args
+                c1 = ll_load_int(&self.cancelled_flag) != 0
+            with cython.critical_section(o):
+                cb2 = o.callback
+                args2 = o.args
+                c2 = ll_load_int(&o.cancelled_flag) != 0
+            return c1 == c2 and cb1 == cb2 and args1 == args2
+        if isinstance(other, asyncio.TimerHandle):
+            if self._when != other._when:
+                return False
+            with cython.critical_section(self):
+                cb1 = self.callback
+                args1 = self.args
+                c1 = ll_load_int(&self.cancelled_flag) != 0
+            return (c1 == other._cancelled and cb1 == other._callback and args1 == other._args)
+        return NotImplemented
 
 
 # Intrusive 4-ary min-heap of TimerHandle ordered by (when, seq). Each
@@ -4700,7 +4795,10 @@ cdef class LoopCore:
         if isinstance(fileobj, int):
             fd = fileobj
         else:
-            fd = fileobj.fileno()
+            try:
+                fd = fileobj.fileno()
+            except (AttributeError, TypeError, ValueError):
+                raise ValueError(f"Invalid file object: {fileobj!r}") from None
         if fd < 0:
             raise ValueError(f"Invalid file descriptor: {fd}")
         return fd
@@ -4715,7 +4813,7 @@ cdef class LoopCore:
         if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, "add_reader")
         self._core._watch_add(self._fileno(fd), 0, h)
-        return h
+        return None
 
     def remove_reader(self, fd):
         if self._core is None:
@@ -4734,7 +4832,7 @@ cdef class LoopCore:
         if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, "add_writer")
         self._core._watch_add(self._fileno(fd), 1, h)
-        return h
+        return None
 
     def remove_writer(self, fd):
         if self._core is None:

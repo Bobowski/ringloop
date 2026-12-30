@@ -678,10 +678,9 @@ cdef class SSLTransport:
             self._fatal_error(exc, "protocol.eof_received() call failed.")
             return
         if keep_open:
-            self._loop.call_exception_handler({
-                "message": "returning true from eof_received() has no effect when using ssl",
-                "protocol": app,
-            })
+            logging.getLogger("asyncio").warning(
+                "returning true from eof_received() has no effect when using ssl"
+            )
         self.close()
 
     def pause_reading(self):

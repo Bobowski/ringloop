@@ -14,9 +14,15 @@ import ringloop
 try:
     ringloop.install()
 except RuntimeError:
-    # Python 3.16+ removes event loop policies: point asyncio.EventLoop at Loop.
+    # Python 3.16+ removes event loop policies: point asyncio's factory and class at Loop.
     if ringloop.NATIVE:
+        import asyncio.events
+        import asyncio.unix_events
+
         setattr(asyncio, "EventLoop", ringloop.Loop)
+        setattr(asyncio.unix_events, "EventLoop", ringloop.Loop)
+        setattr(asyncio, "new_event_loop", ringloop.new_event_loop)
+        setattr(asyncio.events, "new_event_loop", ringloop.new_event_loop)
 
 
 def pytest_report_header(config):

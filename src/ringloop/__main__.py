@@ -63,16 +63,21 @@ def main():
     pwait2 = os.environ.get("RINGLOOP_EPOLL_PWAIT2")
     if pwait2:
         print(f"RINGLOOP_EPOLL_PWAIT2={pwait2}")
-    loop = ringloop.new_event_loop()
+    loop = None
     try:
+        loop = ringloop.new_event_loop()
         print(f"a new loop uses: {loop.backend}")
         flags = loop._core._ring_flags()
         if flags is not None:
             features = flags[0]
             no_iowait = bool(features & (1 << 17))
             print(f"IORING_FEAT_NO_IOWAIT: {'yes' if no_iowait else 'no'}")
+    except (ValueError, OSError) as exc:
+        print(f"a new loop fails: {exc}", file=sys.stderr)
+        sys.exit(1)
     finally:
-        loop.close()
+        if loop is not None:
+            loop.close()
 
 
 if __name__ == "__main__":

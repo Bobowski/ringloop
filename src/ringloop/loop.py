@@ -786,7 +786,12 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             else:
                 future.set_result(result)
 
-        handle = self.add_writer(fd, ready) if writing else self.add_reader(fd, ready)
+        if writing:
+            self.add_writer(fd, ready)
+            handle = self._core._watch_handle(fd, 1)
+        else:
+            self.add_reader(fd, ready)
+            handle = self._core._watch_handle(fd, 0)
         try:
             return await future
         finally:
@@ -796,7 +801,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         """Drop the fd callback `handle`, unless a later registration for the
         same fd has replaced (and so cancelled) it: a cancelled `sock_recv`
         finishes after the next `sock_recv` on that socket has started."""
-        if handle.cancelled() or self.is_closed():
+        if handle is None or handle.cancelled() or self.is_closed():
             return
         if writing:
             self.remove_writer(fd)
@@ -829,7 +834,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             else:
                 future.set_result(result)
 
-        handle = self.add_reader(fd, ready)
+        self.add_reader(fd, ready)
+        handle = self._core._watch_handle(fd, 0)
         try:
             return await future
         finally:
@@ -910,7 +916,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
                 if not view.nbytes:
                     future.set_result(None)
 
-            handle = self.add_writer(fd, ready)
+            self.add_writer(fd, ready)
+            handle = self._core._watch_handle(fd, 1)
             try:
                 await future
             finally:
@@ -964,7 +971,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             else:
                 future.set_result(None)
 
-        handle = self.add_writer(fd, writable)
+        self.add_writer(fd, writable)
+        handle = self._core._watch_handle(fd, 1)
         try:
             await future
         finally:
@@ -1191,7 +1199,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
                     if not future.done():
                         future.set_result(None)
 
-                handle = self.add_writer(fd, writable)
+                self.add_writer(fd, writable)
+                handle = self._core._watch_handle(fd, 1)
                 try:
                     await future
                 finally:
@@ -1245,6 +1254,8 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             ssl_handshake_timeout=None, ssl_shutdown_timeout=None):
         if sock.type != socket.SOCK_STREAM:
             raise ValueError(f"A Stream Socket was expected, got {sock!r}")
+        if ssl is True:
+            raise ValueError("Server side SSL needs a valid SSLContext")
         _check_ssl_args(ssl, ssl_handshake_timeout, ssl_shutdown_timeout, allow_false=True)
         return await self._transport_for(
             sock, protocol_factory, ssl, None,
