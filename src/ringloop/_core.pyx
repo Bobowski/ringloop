@@ -813,12 +813,6 @@ cdef class Transport:
             ll_prep_cancel(&self.core.ring, ud_of(self, OP_RECV), OP_IGNORE)
             self.cancel_sent = True
 
-    cdef _stop_reading(self):
-        if self.core.uring:
-            self._cancel_recv()
-        else:
-            self._epoll_update()
-
     # -- read side -----------------------------------------------------------
 
     cdef _on_recv(self, int res, unsigned flags):
@@ -930,7 +924,10 @@ cdef class Transport:
         # Data arrived while paused: now stop the kernel side too, so TCP
         # backpressure reaches the peer.
         if not self.reading:
-            self._stop_reading()
+            if self.core.uring:
+                self._cancel_recv()
+            else:
+                self._epoll_update()
 
     cdef _deliver(self, const char *p, Py_ssize_t n):
         cdef Py_buffer view
@@ -1074,6 +1071,8 @@ cdef class Transport:
     def pause_reading(self):
         if not owned(self.core):
             return self.core._claimed_call(Transport.pause_reading, (self,))
+        if self.closing or self.closed:
+            return
         if not self.started:
             ll_store_int_relaxed(&self.pause_early, 1)
             return
@@ -1095,10 +1094,12 @@ cdef class Transport:
     def resume_reading(self):
         if not owned(self.core):
             return self.core._claimed_call(Transport.resume_reading, (self,))
+        if self.closing or self.closed:
+            return
         if not self.started:
             ll_store_int_relaxed(&self.pause_early, 0)
             return
-        if self.reading or self.closing:
+        if self.reading:
             return
         ll_store_int_relaxed(&self.reading, 1)
         if self.resuming_stash:
@@ -1285,9 +1286,8 @@ cdef class Transport:
                 if not self.pollout:
                     self.pollout = True
                     self._epoll_update()
-            elif not self.dirty:
-                self.dirty = True
-                self.core.dirty.append(self)
+            else:
+                self._mark_dirty()
         return 0
 
     cdef int _direct_send_io(self, const char *p, Py_ssize_t n) except -1:
@@ -1335,9 +1335,8 @@ cdef class Transport:
                 if not self.pollout:
                     self.pollout = True
                     self._epoll_update()
-            elif not self.dirty:
-                self.dirty = True
-                self.core.dirty.append(self)
+            else:
+                self._mark_dirty()
         return 0
 
     cdef void _direct_send_finish(self) except *:
@@ -1348,16 +1347,14 @@ cdef class Transport:
         if buffered > self.high:
             self._maybe_pause_protocol()
         elif self.proto_paused and buffered <= self.low:
-            self._resume_later()
+            self._mark_dirty()
 
-    cdef _resume_later(self):
-        """A write has emptied the buffer of a paused protocol. The flush at the
-        end of the turn calls resume_writing(). Not the write itself: what
-        resume_writing() writes would land between two write() calls of the
-        program, in the middle of a message."""
+    @cython.final
+    cdef inline int _mark_dirty(self) except -1:
         if not self.dirty:
-            self.dirty = True
             self.core.dirty.append(self)
+            self.dirty = True
+        return 0
 
     cdef inline bint _should_direct_send(self, Py_ssize_t cur_avail, Py_ssize_t n) noexcept:
         cdef bint over_high = cur_avail > self.high or n > self.high - cur_avail
@@ -1553,26 +1550,22 @@ cdef class Transport:
                     if self.cur.off == self.cur.len:
                         self.core._give(&self.cur)
                     buffered = self._buffered()
-                    if self.proto_paused and buffered <= self.low and not self.lost_scheduled:
-                        self._resume_later()
                 elif n < 0 and errno != EAGAIN and errno != EINTR:
                     self._sync_buffered()
                     self._fatal_error(os_error(errno), "Fatal write error on socket transport")
                     return
             if buffered > self.high:
                 self._sync_buffered()
-                if self.cur.len > self.cur.off and not self.dirty and (self.core.uring or not self.pollout):
-                    self.dirty = True
-                    self.core.dirty.append(self)
+                if self.cur.len > self.cur.off and (self.core.uring or not self.pollout):
+                    self._mark_dirty()
                 self._maybe_pause_protocol()
                 return
         if self.cur.len == self.cur.off and self.cur.p != NULL and not self.dirty:
             self.core._give(&self.cur)
         self._sync_buffered()
         if self.cur.len > self.cur.off:
-            if not self.dirty and (self.core.uring or not self.pollout):
-                self.dirty = True
-                self.core.dirty.append(self)
+            if self.core.uring or not self.pollout:
+                self._mark_dirty()
         else:
             if buffered == 0:
                 if self.closing:
@@ -1584,7 +1577,7 @@ cdef class Transport:
                     self.eof_out = True
                     c_shutdown(self.fd, SHUT_WR)
             if self.proto_paused and buffered <= self.low and not self.lost_scheduled:
-                self._resume_later()
+                self._mark_dirty()
 
     cdef _maybe_pause_protocol(self):
         if self._buffered() <= self.high or self.proto_paused:
@@ -1611,7 +1604,7 @@ cdef class Transport:
             return
         if self.cur.len == self.cur.off:
             if self.proto_paused and self._buffered() <= self.low:
-                self._drained()  # see _resume_later
+                self._drained()  # see _mark_dirty
             return
         if core.uring:
             if self.send_inflight:
@@ -2027,8 +2020,10 @@ cdef class Transport:
         ll_store_int_relaxed(&self.closing, 1)
         if self._buffered() == 0:
             self._schedule_lost(None)  # which cancels what is outstanding
-        elif self.core.uring or self.pollout:
-            self._stop_reading()       # no more input while the output drains
+        elif self.core.uring:
+            self._cancel_recv()        # no more input while the output drains
+        elif self.pollout:
+            self._epoll_update()
         # else (epoll) the flush at the end of this turn sends the output, and
         # if the socket does not take all of it, asks for "writable" only.
 

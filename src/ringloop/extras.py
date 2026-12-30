@@ -118,13 +118,13 @@ class ReadPipeTransport(asyncio.ReadTransport):
             raise ValueError("Pipe transport is for pipes/sockets only.")
         if loop.is_closed():
             raise RuntimeError("Event loop is closed")
-        os.set_blocking(fileno, False)
         handles = []
         try:
             handles.append(loop.call_soon(protocol.connection_made, self))
             handles.append(loop.call_soon(self._add_reader))
             if waiter is not None:
                 handles.append(loop.call_soon(_set_waiter, waiter))
+            os.set_blocking(fileno, False)
         except BaseException:
             for h in handles:
                 h.cancel()
@@ -246,7 +246,6 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
             raise ValueError("Pipe transport is only for pipes, sockets and character devices")
         if loop.is_closed():
             raise RuntimeError("Event loop is closed")
-        os.set_blocking(fileno, False)
         handles = []
         try:
             handles.append(loop.call_soon(protocol.connection_made, self))
@@ -255,6 +254,7 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
                 handles.append(loop.call_soon(self._add_close_watch))
             if waiter is not None:
                 handles.append(loop.call_soon(_set_waiter, waiter))
+            os.set_blocking(fileno, False)
         except BaseException:
             for h in handles:
                 h.cancel()
@@ -315,6 +315,7 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
                     return
                 if n == total:
                     return
+                self._loop.add_writer(self._fileno, self._write_ready)
                 if n > 0:
                     if is_bytes:
                         self._buffer += view[n:]
@@ -323,7 +324,6 @@ class WritePipeTransport(_FlowControl, asyncio.WriteTransport):
                             self._buffer += rem
                 else:
                     self._buffer += view
-                self._loop.add_writer(self._fileno, self._write_ready)
             else:
                 self._buffer += view
         finally:
@@ -501,6 +501,8 @@ class ProcessTransport(asyncio.SubprocessTransport):
             self._pipes[1] = None
         if stderr == subprocess.PIPE:
             self._pipes[2] = None
+        if loop.is_closed():
+            raise RuntimeError("Event loop is closed")
         self._proc = subprocess.Popen(
             args, shell=shell, stdin=stdin, stdout=stdout, stderr=stderr,
             universal_newlines=False, bufsize=bufsize, **kwargs)
@@ -510,14 +512,25 @@ class ProcessTransport(asyncio.SubprocessTransport):
             try:
                 self._pidfd = os.pidfd_open(self._pid)
             except (AttributeError, OSError):
+                pass
+            else:
+                loop.add_reader(self._pidfd, self._on_exit)
+            coro = self._connect_pipes(waiter)
+            try:
+                self._connect_task = loop.create_task(coro)
+            except BaseException:
+                coro.close()
+                raise
+            if self._pidfd < 0:
                 # No pidfd (Linux before 5.3, or out of descriptors): wait for
                 # the child in a thread instead.
                 threading.Thread(target=self._wait_in_thread, args=(self._proc,),
                                  name=f"ringloop-waitpid-{self._pid}", daemon=True).start()
-            else:
-                loop.add_reader(self._pidfd, self._on_exit)
-            self._connect_task = loop.create_task(self._connect_pipes(waiter))
         except BaseException:
+            connect_task = getattr(self, "_connect_task", None)
+            if connect_task is not None and not connect_task.done():
+                connect_task._log_destroy_pending = False
+                connect_task.cancel()
             if self._pidfd >= 0:
                 try:
                     loop.remove_reader(self._pidfd)

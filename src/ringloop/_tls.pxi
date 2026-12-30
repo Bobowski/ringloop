@@ -70,7 +70,7 @@ cdef class SSLTransport:
     def __init__(self, loop, app_protocol, sslcontext, waiter=None,
                  bint server_side=False, server_hostname=None,
                  handshake_timeout=None, shutdown_timeout=None,
-                 bint call_connection_made=True):
+                 bint call_connection_made=True, bint app_paused=False):
         cdef double ht, st
         if handshake_timeout is None:
             ht = HANDSHAKE_TIMEOUT
@@ -115,7 +115,7 @@ cdef class SSLTransport:
         self._defer_read = False
         self._defer_pause = False
         self._pause_deferred = False
-        self._app_paused_writing = False
+        self._app_paused_writing = app_paused and not call_connection_made
         self._raw_paused = False
         self._backlog = None
         self._backlog_size = 0
@@ -171,8 +171,6 @@ cdef class SSLTransport:
                 self._low = <Py_ssize_t>lims[0]
                 self._high = <Py_ssize_t>lims[1]
         self._raw_paused = bool(getattr(transport, "_protocol_paused", False))
-        if not self._call_connection_made and self._raw_paused:
-            self._app_paused_writing = True
         if ll_load_int_relaxed(&self._closing):
             self._state = _TLS_CLOSED
             self._cancel_timer()
@@ -269,7 +267,7 @@ cdef class SSLTransport:
 
     cdef void _pause_app_writing(self) except *:
         cdef object app
-        if (self._state != _TLS_OPEN or ll_load_int_relaxed(&self._closing)
+        if (self._state != _TLS_OPEN or self._is_closing_owned()
                 or self._app_paused_writing or not self._app_made or self._app_lost):
             return
         if self._defer_pause:
@@ -290,28 +288,53 @@ cdef class SSLTransport:
                     "protocol": app,
                 })
 
-    cdef void _maybe_pause_writing(self) except *:
-        if not self._app_paused_writing and self._total_buffered() > self._high:
-            self._pause_app_writing()
+    cdef bint _arm_raw_resume(self) except -1:
+        cdef object raw = self._raw
+        cdef Transport t
+        cdef SSLTransport inner
+        cdef Py_ssize_t inner_own
+        if raw is None:
+            return False
+        if self._raw_paused or getattr(raw, "_protocol_paused", False):
+            self._raw_paused = True
+            return True
+        if type(raw) is Transport:
+            t = <Transport>raw
+            if not t.closing and not t.lost_scheduled and not t.closed and t._buffered() > 0:
+                t.proto_paused = True
+                self._raw_paused = True
+                return True
+            return False
+        if type(raw) is SSLTransport:
+            inner = <SSLTransport>raw
+            if (inner._state != _TLS_OPEN or inner._is_closing_owned()
+                    or not inner._app_made or inner._app_lost):
+                return False
+            inner_own = inner._outgoing.pending + inner._backlog_size
+            if inner_own > inner._low:
+                inner._app_paused_writing = True
+                self._raw_paused = True
+                return True
+            if inner._arm_raw_resume() or inner_own > 0:
+                inner._app_paused_writing = True
+                self._raw_paused = True
+                return True
+            return False
+        return False
 
     cdef void _maybe_resume_writing(self) except *:
-        cdef object app, raw
+        cdef object app
         cdef Py_ssize_t own
-        if (self._state != _TLS_OPEN or ll_load_int_relaxed(&self._closing)
+        if (self._state != _TLS_OPEN or self._is_closing_owned()
                 or not self._app_paused_writing or not self._app_made or self._app_lost):
             return
         if self._total_buffered() > self._low:
-            raw = self._raw
-            if raw is None or self._raw_paused or getattr(raw, "_protocol_paused", False):
+            if self._raw is None:
                 return
             own = self._outgoing.pending + self._backlog_size
             if own > self._low:
                 return
-            if (type(raw) is Transport and not (<Transport>raw).closing
-                    and not (<Transport>raw).lost_scheduled and not (<Transport>raw).closed
-                    and (<Transport>raw)._buffered() > (<Transport>raw).low):
-                (<Transport>raw).proto_paused = True
-                self._raw_paused = True
+            if self._arm_raw_resume() or own > 0:
                 return
         self._app_paused_writing = False
         app = self._app
@@ -743,7 +766,8 @@ cdef class SSLTransport:
         else:
             (<list>self._backlog).append(chunk)
         ll_store_ssize_relaxed(&self._backlog_size, self._backlog_size + PyBytes_GET_SIZE(chunk))
-        self._maybe_pause_writing()
+        if not self._app_paused_writing and self._total_buffered() > self._high:
+            self._pause_app_writing()
 
     cdef void _write(self, object data) except *:
         cdef Py_ssize_t total, n, written = 0, end
@@ -1075,7 +1099,8 @@ cdef class SSLTransport:
                 self._high = high
                 self._low = low
                 self._limits_set = True
-        self._maybe_pause_writing()
+        if not self._app_paused_writing and self._total_buffered() > self._high:
+            self._pause_app_writing()
 
     # -- closing -------------------------------------------------------------
 

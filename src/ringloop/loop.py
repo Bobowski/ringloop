@@ -40,7 +40,7 @@ _DEBUG_STACK_DEPTH = 10
 # What connect() on a non-blocking socket answers while it is under way.
 # (EAGAIN on Linux connect() means the connection was NOT started, e.g. full AF_UNIX backlog.)
 _CONNECTING = frozenset((errno.EINPROGRESS, errno.EALREADY, errno.EINTR))
-_orphaned_wakeup_sockets: list[socket.socket] = []  # see Loop._close_signal_socket
+_orphaned_wakeup_sockets: list[tuple[socket.socket, socket.socket]] = []  # see Loop._close_signal_socket
 
 # Every loop of the process, for the fork hook below. Plain weakrefs (no
 # weakref callbacks) avoid GC mutating the container during fork().
@@ -127,9 +127,13 @@ def _interleave_addrinfos(infos, first_family_count=1):
     return ordered
 
 
-def _check_ssl_args(ssl, handshake_timeout, shutdown_timeout, *, allow_false=False):
-    if ssl is not None and not (allow_false and ssl is False) and not isinstance(ssl, ssl_module.SSLContext):
-        raise TypeError("ssl argument must be an SSLContext or None")
+def _check_ssl_args(ssl, handshake_timeout, shutdown_timeout, *, allow_false=False, allow_bool=False):
+    if ssl is not None:
+        if allow_bool:
+            if not isinstance(ssl, (bool, ssl_module.SSLContext)):
+                raise TypeError("ssl argument must be an SSLContext, bool or None")
+        elif not (allow_false and ssl is False) and not isinstance(ssl, ssl_module.SSLContext):
+            raise TypeError("ssl argument must be an SSLContext or None")
     if handshake_timeout is not None and not ssl:
         raise ValueError("ssl_handshake_timeout is only meaningful with ssl")
     if shutdown_timeout is not None and not ssl:
@@ -960,30 +964,10 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             return
         if err not in _CONNECTING:
             raise OSError(err, os.strerror(err))
-        future = self.create_future()
-        fd = sock.fileno()
-
-        def writable():
-            if future.done():
-                return
-            try:
-                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-            except (SystemExit, KeyboardInterrupt):
-                raise
-            except BaseException as exc:
-                future.set_exception(exc)
-                return
-            if err:
-                future.set_exception(OSError(err, f"Connect call failed {address}"))
-            else:
-                future.set_result(None)
-
-        self.add_writer(fd, writable)
-        handle = self._core._watch_handle(fd, 1)
-        try:
-            await future
-        finally:
-            self._unwatch(fd, True, handle)
+        await self._wait_writable(sock.fileno())
+        err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if err:
+            raise OSError(err, f"Connect call failed {address}")
 
     # -- transports ----------------------------------------------------------
 
@@ -1029,9 +1013,11 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         if not getattr(transport, "_start_tls_compatible", False):
             raise TypeError(f"transport {transport!r} is not supported by start_tls()")
         waiter = self.create_future()
+        app_paused = bool(getattr(transport, "_protocol_paused", False))
         tls = SSLTransport(
             self, protocol, sslcontext, waiter, server_side, server_hostname,
-            ssl_handshake_timeout, ssl_shutdown_timeout, call_connection_made=False)
+            ssl_handshake_timeout, ssl_shutdown_timeout,
+            call_connection_made=False, app_paused=app_paused)
         transport.pause_reading()
         if server_side:
             # A stream server that calls start_tls() after the client has
@@ -1072,12 +1058,7 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
             if not host:
                 raise ValueError("You must set server_hostname when using ssl without a host")
             server_hostname = host
-        if ssl is not None and not isinstance(ssl, (bool, ssl_module.SSLContext)):
-            raise TypeError("ssl argument must be an SSLContext, bool or None")
-        if ssl_handshake_timeout is not None and not ssl:
-            raise ValueError("ssl_handshake_timeout is only meaningful with ssl")
-        if ssl_shutdown_timeout is not None and not ssl:
-            raise ValueError("ssl_shutdown_timeout is only meaningful with ssl")
+        _check_ssl_args(ssl, ssl_handshake_timeout, ssl_shutdown_timeout, allow_bool=True)
 
         passed = sock is not None
         if host is not None or port is not None:
@@ -1205,13 +1186,9 @@ class Loop(LoopCore, ExtrasMixin, asyncio.AbstractEventLoop):  # type: ignore[mi
         if ssl:
             if server_hostname is None:
                 raise ValueError("you have to pass server_hostname when using ssl")
-        else:
-            if server_hostname is not None:
-                raise ValueError("server_hostname is only meaningful with ssl")
-            if ssl_handshake_timeout is not None:
-                raise ValueError("ssl_handshake_timeout is only meaningful with ssl")
-            if ssl_shutdown_timeout is not None:
-                raise ValueError("ssl_shutdown_timeout is only meaningful with ssl")
+        elif server_hostname is not None:
+            raise ValueError("server_hostname is only meaningful with ssl")
+        _check_ssl_args(ssl, ssl_handshake_timeout, ssl_shutdown_timeout, allow_bool=True)
         passed = sock is not None
         if path is not None:
             if passed:

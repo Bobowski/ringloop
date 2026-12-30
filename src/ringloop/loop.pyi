@@ -9,7 +9,6 @@ import ssl
 from _typeshed import ReadableBuffer, StrPath, WriteableBuffer
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor
-from contextvars import Context
 from socket import _Address, _GetAddrInfoResult, _RetAddress
 from typing import IO, Any, Literal, TypeVar, TypeVarTuple, Unpack, overload
 
