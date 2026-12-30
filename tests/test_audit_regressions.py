@@ -9,6 +9,8 @@ wrong or only different.
 
 import array
 import asyncio
+import contextvars
+import ctypes
 import errno as _errno
 import gc
 import os
@@ -2134,3 +2136,269 @@ def test_h11_sock_sendall_and_recv_edge_cases(backend):
             b.close()
 
     run(main(), backend)
+
+
+def test_l1_b1_ll_submit_all_with_spilled_sqes():
+    """ll_submit_all() must unspill before submitting when sq_pending == 0."""
+    from ringloop._core import uring_probe
+
+    if uring_probe() is not None:
+        pytest.skip("io_uring not available here")
+    loop = ringloop.new_event_loop(backend="uring")
+    core = loop._core
+    try:
+        async def setup():
+            return await loop.create_server(asyncio.Protocol, HOST, 0)
+
+        server = loop.run_until_complete(setup())
+        port = server.sockets[0].getsockname()[1]
+        bind_error = None
+        enters_before = enters_after = 0
+
+        def close_server_and_check():
+            nonlocal bind_error, enters_before, enters_after
+            enters_before = core._ring_enters()
+            server.close()
+            enters_after = core._ring_enters()
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind((HOST, port))
+                s.listen(1)
+            except OSError as exc:
+                bind_error = exc
+            finally:
+                s.close()
+            loop.stop()
+
+        spilled = core._test_spill(2500, 1)
+        assert spilled > 0
+        loop.call_soon(close_server_and_check)
+        loop.run_forever()
+        assert enters_after - enters_before >= 1
+        assert bind_error is None, repr(bind_error)
+    finally:
+        loop.close()
+
+
+def test_l1_b2_context_preserved_when_accept_handler_closes_server(backend):
+    """Closing a server from accept error handler must not leak ContextVar state."""
+    var = contextvars.ContextVar("l1_b2_req", default="outside")
+    results = {}
+
+    def run_case(kind):
+        loop = ringloop.new_event_loop(backend=backend)
+        server_holder = []
+        errors = []
+
+        def exc_handler(l, ctx):
+            errors.append(ctx)
+            server_holder[0].close()
+            l.stop()
+
+        loop.set_exception_handler(exc_handler)
+
+        def bad_factory():
+            raise RuntimeError("boom in protocol factory")
+
+        async def start():
+            var.set(f"SECRET_{kind}")
+            srv = await loop.create_server(
+                bad_factory if kind == "accepted" else asyncio.Protocol, HOST, 0
+            )
+            server_holder.append(srv)
+            return srv
+
+        outer_ctx = contextvars.copy_context()
+
+        def run_in_outer():
+            srv_ctx = contextvars.copy_context()
+            srv = srv_ctx.run(lambda: loop.run_until_complete(start()))
+            assert var.get() == "outside"
+            if kind == "accepted":
+                cli = socket.create_connection(srv.sockets[0].getsockname())
+                try:
+                    loop.run_forever()
+                finally:
+                    cli.close()
+            else:
+                dup = socket.fromfd(srv.sockets[0].fileno(), socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    dup.shutdown(socket.SHUT_RDWR)
+                finally:
+                    dup.close()
+                loop.call_later(0.2, loop.stop)
+                loop.run_forever()
+            assert var.get() == "outside"
+            assert len(errors) >= 1
+
+        try:
+            outer_ctx.run(run_in_outer)
+            results[kind] = "ok"
+        except BaseException as exc:
+            results[kind] = exc
+        finally:
+            loop.close()
+
+    for case in ("accepted", "accept_error"):
+        th = threading.Thread(target=run_case, args=(case,))
+        th.start()
+        th.join(timeout=5)
+        assert not th.is_alive()
+        assert results.get(case) == "ok", f"{case}: {results.get(case)!r}"
+
+
+def test_l1_b3_partial_send_resumes_writing_at_low_water(backend):
+    """resume_writing() must fire when partial write drains paused transport <= low."""
+    def run_direct_case():
+        s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        s1.setblocking(False)
+        s2.setblocking(False)
+        s1.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        s2.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        events = []
+
+        class Proto(asyncio.Protocol):
+            def connection_made(self, transport):
+                self.t = transport
+
+            def pause_writing(self):
+                events.append(("pause", self.t.get_write_buffer_size()))
+
+            def resume_writing(self):
+                events.append(("resume", self.t.get_write_buffer_size()))
+
+        async def main():
+            loop = asyncio.get_running_loop()
+            t, _ = await loop.create_connection(Proto, sock=s1)
+            while True:
+                try:
+                    s1.send(b"z" * 4096)
+                except BlockingIOError:
+                    break
+            if backend == "uring":
+                t.set_write_buffer_limits(high=8500, low=8000)
+                t.write(b"a" * 10000)
+                assert events == [("pause", 10000)]
+                got = 0
+                while got < 8192:
+                    got += len(s2.recv(8192 - got))
+                t.write(b"b" * 500)
+            else:
+                got = 0
+                while got < 8192:
+                    got += len(s2.recv(8192 - got))
+                t.set_write_buffer_limits(high=10000, low=8000)
+                t.write(b"a" * 9000)
+                t.set_write_buffer_limits(high=8500, low=8000)
+                assert events == [("pause", 9000)]
+                t.write(b"b" * 500)
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+            assert 0 < t.get_write_buffer_size() <= 8000
+            assert t._protocol_paused is False
+            assert [e[0] for e in events] == ["pause", "resume"], events
+            t.abort()
+
+        try:
+            run(main(), backend)
+        finally:
+            s2.close()
+
+    run_direct_case()
+
+    if backend == "epoll":
+        s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        s1.setblocking(False)
+        s2.setblocking(False)
+        s1.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        s2.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        events = []
+
+        class GenProto(asyncio.Protocol):
+            def connection_made(self, transport):
+                self.t = transport
+
+            def pause_writing(self):
+                events.append(("pause", self.t.get_write_buffer_size()))
+
+            def resume_writing(self):
+                events.append(("resume", self.t.get_write_buffer_size()))
+
+        async def main_gen():
+            loop = asyncio.get_running_loop()
+            t, _ = await loop.create_connection(GenProto, sock=s1)
+            while True:
+                try:
+                    s1.send(b"z" * 4096)
+                except BlockingIOError:
+                    break
+            got = 0
+            while got < 8192:
+                got += len(s2.recv(8192 - got))
+            t.set_write_buffer_limits(high=10000, low=8000)
+            t.write(b"a" * 9000)
+            t.set_write_buffer_limits(high=8500, low=8000)
+            assert events == [("pause", 9000)]
+            t.writelines(b"b" * 100 for _ in range(5))
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+            assert 0 < t.get_write_buffer_size() <= 8000
+            assert t._protocol_paused is False
+            assert [e[0] for e in events] == ["pause", "resume"], events
+            t.abort()
+
+        try:
+            run(main_gen(), backend)
+        finally:
+            s2.close()
+
+
+def test_l1_b5_closed_loop_releases_pool_and_scratch(backend):
+    """Closing a loop frees pooled OutBufs and scratch instead of pinning them."""
+    libc = ctypes.CDLL("libc.so.6")
+
+    def rss_kb():
+        with open("/proc/self/statm") as f:
+            pages = int(f.read().split()[1])
+        return pages * os.sysconf("SC_PAGE_SIZE") // 1024
+
+    def allocate_and_close(count):
+        kept = []
+        for _ in range(count):
+            loop = ringloop.new_event_loop(backend=backend)
+            s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            s1.setblocking(False)
+            s2.setblocking(False)
+
+            async def churn():
+                t, _ = await loop.create_connection(asyncio.Protocol, sock=s1)
+                t.write(b"x" * 200_000)
+                await asyncio.sleep(0.005)
+                t.abort()
+
+            loop.run_until_complete(churn())
+            loop.close()
+            s2.close()
+            kept.append(loop)
+        return kept
+
+    warm = allocate_and_close(2)
+    del warm
+    gc.collect()
+    libc.malloc_trim(0)
+    before = rss_kb()
+
+    kept = allocate_and_close(16)
+    gc.collect()
+    libc.malloc_trim(0)
+    after_close = rss_kb()
+
+    del kept
+    gc.collect()
+    libc.malloc_trim(0)
+    after_del = rss_kb()
+
+    freed_on_del = after_close - after_del
+    max_expected_kb = 8 * 1024 if backend == "uring" else 2 * 1024
+    assert freed_on_del < max_expected_kb, (before, after_close, after_del, freed_on_del)

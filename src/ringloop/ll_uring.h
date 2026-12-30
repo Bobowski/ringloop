@@ -27,7 +27,6 @@
 
 typedef struct {
     int fd;
-    unsigned flags;            /* setup flags the kernel accepted */
     unsigned features;         /* IORING_FEAT_* the kernel reported */
     unsigned enter_wait_flags; /* added to io_uring_enter calls that wait (LL_ENTER_NO_IOWAIT) */
     unsigned seen_wait_flags;  /* tests: every flag a waiting ll_submit_and_wait passed */
@@ -99,41 +98,33 @@ static inline void ll__dontfork(ll_ring *r, void *ptr, size_t sz, unsigned bit) 
 }
 #endif
 
-/* The ring is released when its last reference goes: the fd and the three
- * ring mappings each hold one, and the kernel cancels outstanding requests
- * from there, asynchronously. Nothing here can make that synchronous; the
- * order below only keeps our own bookkeeping simple. */
-static void ll_ring_close(ll_ring *r) {
+static void ll__ring_release(ll_ring *r, unsigned skip) {
     if (r->fd >= 0) close(r->fd);
     free(r->spill);
-    if (r->sqes && (void *)r->sqes != MAP_FAILED) munmap(r->sqes, r->sqes_sz);
-    if (r->cq_ptr && r->cq_ptr != r->ring_ptr && r->cq_ptr != MAP_FAILED) munmap(r->cq_ptr, r->cq_sz);
-    if (r->ring_ptr && r->ring_ptr != MAP_FAILED) munmap(r->ring_ptr, r->ring_sz);
-    if (r->br && (void *)r->br != MAP_FAILED) munmap(r->br, r->buf_count * sizeof(struct ll_buf));
-    if (r->buf_mem && r->buf_mem != MAP_FAILED) munmap(r->buf_mem, (size_t)r->buf_count * r->buf_size);
-    memset(r, 0, sizeof *r);
-    r->fd = -1;
-}
-
-/* Forked child only: drop the child's ring fd and spill buffer, and only
- * unmap regions that were NOT marked MADV_DONTFORK (those VMAs do not exist
- * in the child, and their addresses may already be reused by the allocator). */
-static void ll_ring_abandon(ll_ring *r) {
-    if (r->fd >= 0) close(r->fd);
-    free(r->spill);
-    if (!(r->dontfork & (1u << 2)) && r->sqes && (void *)r->sqes != MAP_FAILED)
+    if (!(skip & (1u << 2)) && r->sqes && (void *)r->sqes != MAP_FAILED)
         munmap(r->sqes, r->sqes_sz);
-    if (!(r->dontfork & (1u << 1)) && r->cq_ptr && r->cq_ptr != r->ring_ptr && r->cq_ptr != MAP_FAILED)
+    if (!(skip & (1u << 1)) && r->cq_ptr && r->cq_ptr != r->ring_ptr && r->cq_ptr != MAP_FAILED)
         munmap(r->cq_ptr, r->cq_sz);
-    if (!(r->dontfork & (1u << 0)) && r->ring_ptr && r->ring_ptr != MAP_FAILED)
+    if (!(skip & (1u << 0)) && r->ring_ptr && r->ring_ptr != MAP_FAILED)
         munmap(r->ring_ptr, r->ring_sz);
-    if (!(r->dontfork & (1u << 3)) && r->br && (void *)r->br != MAP_FAILED)
+    if (!(skip & (1u << 3)) && r->br && (void *)r->br != MAP_FAILED)
         munmap(r->br, (size_t)r->buf_count * sizeof(struct ll_buf));
-    if (!(r->dontfork & (1u << 4)) && r->buf_mem && r->buf_mem != MAP_FAILED)
+    if (!(skip & (1u << 4)) && r->buf_mem && r->buf_mem != MAP_FAILED)
         munmap(r->buf_mem, (size_t)r->buf_count * r->buf_size);
     memset(r, 0, sizeof *r);
     r->fd = -1;
 }
+
+/* The ring is released when its last reference goes: the fd and the three
+ * ring mappings each hold one, and the kernel cancels outstanding requests
+ * from there, asynchronously. Nothing here can make that synchronous; the
+ * order above only keeps our own bookkeeping simple. */
+static inline void ll_ring_close(ll_ring *r) { ll__ring_release(r, 0); }
+
+/* Forked child only: drop the child's ring fd and spill buffer, and only
+ * unmap regions that were NOT marked MADV_DONTFORK (those VMAs do not exist
+ * in the child, and their addresses may already be reused by the allocator). */
+static inline void ll_ring_abandon(ll_ring *r) { ll__ring_release(r, r->dontfork); }
 
 /* Returns 0, or -errno. buf_count must be a power of two (see RECV_BUFS).
  *
@@ -164,7 +155,6 @@ static int ll_ring_init(ll_ring *r, unsigned entries, unsigned buf_count, unsign
         r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
     }
     if (r->fd < 0) return -errno;
-    r->flags = p.flags;
     r->features = p.features;
     /* A loop always has requests outstanding (its recvs and accepts), and
      * from Linux 6.5 a thread waiting in io_uring_enter with requests
@@ -357,10 +347,10 @@ static inline unsigned ll_unsubmitted(ll_ring *r) {
  * than the ring's owner (SINGLE_ISSUER), or while completions overflow. */
 static unsigned ll_submit_all(ll_ring *r) {
     while (!r->broken) {
+        ll_unspill(r);
         unsigned before = ll_unsubmitted(r);
         if (before == 0) return 0;
         ll_submit(r);
-        ll_unspill(r);
         if (ll_unsubmitted(r) >= before) break;  /* no progress */
     }
     return ll_unsubmitted(r);

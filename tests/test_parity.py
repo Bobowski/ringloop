@@ -207,3 +207,32 @@ def test_p10_transport_write_type_checks_match_asyncio(loop_kind, tls):
         loop.run_until_complete(main())
     finally:
         loop.close()
+
+
+def test_l1_b4_closed_loop_reader_writer_parity(loop_kind):
+    loop = _make_loop(loop_kind)
+    s1, s2 = socket.socketpair()
+    s1.setblocking(False)
+    s2.setblocking(False)
+    closed_sock, peer = socket.socketpair()
+    closed_sock.close()
+    peer.close()
+    loop.close()
+    try:
+        assert loop.remove_reader(closed_sock) is False
+        assert loop.remove_writer(closed_sock) is False
+        assert loop.remove_reader(-1) is False
+        assert loop.remove_writer(-1) is False
+        for fd in (closed_sock, -1):
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                loop.add_reader(fd, lambda: None)
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                loop.add_writer(fd, lambda: None)
+        loop.set_debug(True)
+        with pytest.raises(RuntimeError, match="Event loop is closed"):
+            loop.add_reader(s1, 123)
+        with pytest.raises(RuntimeError, match="Event loop is closed"):
+            loop.add_writer(s1, 123)
+    finally:
+        s1.close()
+        s2.close()

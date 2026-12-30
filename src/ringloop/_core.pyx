@@ -82,7 +82,7 @@ cdef extern from "Python.h":
     # The same two, and some bytes macros, on a borrowed pointer (no temporary
     # reference).
     int context_enter "PyContext_Enter"(PyObject *ctx) except -1
-    int context_exit "PyContext_Exit"(PyObject *ctx) except -1
+    int context_exit "PyContext_Exit"(PyObject *ctx)
     bint is_bytes "PyBytes_CheckExact"(PyObject *o)
     Py_ssize_t bytes_size "PyBytes_GET_SIZE"(PyObject *o)
     char *bytes_data "PyBytes_AS_STRING"(PyObject *o)
@@ -172,7 +172,6 @@ cdef extern from "<sys/socket.h>" nogil:
         MSG_NOSIGNAL
         MSG_DONTWAIT
         SHUT_WR
-        SHUT_RDWR
         SOCK_NONBLOCK
         SOCK_CLOEXEC
         SOL_SOCKET
@@ -256,13 +255,10 @@ cdef extern from "ll_uring.h" nogil:
         unsigned flags
     ctypedef struct ll_ring:
         int fd
-        unsigned flags
         unsigned features
         unsigned enter_wait_flags
         unsigned seen_wait_flags
         unsigned seen_nowait_flags
-        unsigned buf_size
-        unsigned spill_n
         unsigned long spilled
         unsigned long enters
         unsigned test_fail_submits
@@ -271,7 +267,6 @@ cdef extern from "ll_uring.h" nogil:
     void ll_ring_close(ll_ring *r)
     void ll_ring_abandon(ll_ring *r)
     const char *ll_last_init_step()
-    int ll_submit(ll_ring *r)
     unsigned ll_submit_all(ll_ring *r)
     unsigned ll_unsubmitted(ll_ring *r)
     int ll_submit_and_wait(ll_ring *r, unsigned wait, int64_t timeout_ns)
@@ -466,6 +461,18 @@ cdef inline bint owned(Core core) noexcept:
     return ll_load_u64_relaxed(&core.owner) == ll_thread_id()
 
 
+cdef inline int _exit_ctx(PyObject **entered) except -1:
+    cdef PyObject *prev = entered[0]
+    cdef int rc
+    if prev != NULL:
+        entered[0] = NULL
+        rc = context_exit(prev)
+        Py_DECREF(<object>prev)
+        if rc < 0:
+            return -1
+    return 0
+
+
 cdef object address_of(const sockaddr_in6 *a6):
     """An IPv4, IPv6 or unnamed Unix address as the socket module writes it."""
     cdef char text[INET6_ADDRSTRLEN]
@@ -630,10 +637,6 @@ cdef class Transport:
             memcpy(&self.peer, addr, n)
             self.peer_len = <unsigned char>n
 
-    cdef object _peername(self):
-        """`peer` as socket.getpeername() writes it."""
-        return address_of(&self.peer)
-
     cdef _set_protocol(self, object protocol):
         cdef object old, get_buf = None, buf_upd = None, data_recv = None
         cdef bint is_buf
@@ -659,11 +662,6 @@ cdef class Transport:
         self.p_data_received = data_recv
 
     # -- start ---------------------------------------------------------------
-
-    cdef _connection_made_now(self):
-        """Accept path: call connection_made inline, then start reading."""
-        self.protocol.connection_made(self)
-        self._start_reading()
 
     def _start_reading(self):
         if self.started or self.closing:
@@ -757,10 +755,6 @@ cdef class Transport:
                 self._force_close(os_error(err))
                 return
         self.in_epoll = True
-
-    cdef _after_hup(self):
-        if not self.closed:
-            self._cancel_recv()
 
     cdef _arm_recv(self):
         cdef Core core = self.core
@@ -1347,11 +1341,13 @@ cdef class Transport:
         return 0
 
     cdef void _direct_send_finish(self) except *:
+        cdef Py_ssize_t buffered
         if self.lost_scheduled or self.closed:
             return
-        if self.cur.len > self.cur.off:
+        buffered = self._buffered()
+        if buffered > self.high:
             self._maybe_pause_protocol()
-        elif self.proto_paused:
+        elif self.proto_paused and buffered <= self.low:
             self._resume_later()
 
     cdef _resume_later(self):
@@ -1369,25 +1365,30 @@ cdef class Transport:
             return not self.pollout and (over_high or n >= DIRECT_SEND_THRESHOLD)
         return not self.send_inflight and over_high
 
-    cdef void _write_bytes_c(self, bytes data) except *:
+    @cython.final
+    cdef int _write_bytes_c(self, bytes data) except -1:
         """Fast path for SSLTransport._flush() (caller already verified ownership)."""
-        cdef Py_ssize_t n = PyBytes_GET_SIZE(data)
-        cdef const char *p = PyBytes_AS_STRING(data)
-        cdef Py_ssize_t cur_avail
-        if n == 0 or self._write_refused():
-            return
+        cdef Py_ssize_t n, cur_avail
+        cdef const char *p
+        if self._write_refused():
+            return 0
         self.wgen += 1
+        n = PyBytes_GET_SIZE(data)
+        if n == 0:
+            return 0
+        p = PyBytes_AS_STRING(data)
         cur_avail = self.cur.len - self.cur.off
         if self._should_direct_send(cur_avail, n):
             self._direct_send_io(p, n)
             self._direct_send_finish()
-            return
+            return 0
         if self.cur.p == NULL:
             self.core._take(&self.cur)
         try:
             out_append(&self.cur, p, n)
         finally:
             self._after_write()
+        return 0
 
     cdef bint _write_refused(self) except -1:
         if self.sendfile_active:
@@ -1534,31 +1535,13 @@ cdef class Transport:
 
     cdef _after_write(self):
         cdef ssize_t n
+        cdef Py_ssize_t buffered
         if self.lost_scheduled or self.closed:
             self.core._give(&self.cur)
             self._sync_buffered()
             return
-        if self.cur.len == self.cur.off:
-            # Nothing was written (or a failing writelines() rolled back): an
-            # idle transport holds no buffer, and a close()/write_eof() that
-            # deferred on the rolled-back bytes must finish now.
-            if self.cur.p != NULL and not self.dirty:
-                self.core._give(&self.cur)
-            self._sync_buffered()
-            if self._buffered() == 0:
-                if self.closing:
-                    self._schedule_lost(None)
-                    if not self.core.uring and self.in_epoll:
-                        self._epoll_update()
-                elif self.eof_out_pending:
-                    self.eof_out_pending = False
-                    self.eof_out = True
-                    c_shutdown(self.fd, SHUT_WR)
-                if self.proto_paused and not self.lost_scheduled:
-                    self._resume_later()
-            return
-        cdef Py_ssize_t buffered = self._buffered()
-        if buffered > self.high:
+        buffered = self._buffered()
+        if self.cur.len > self.cur.off and buffered > self.high:
             # More than the high-water mark is waiting for the end of the
             # turn: try the socket now, as a plain send, before queuing on
             # core.dirty or pausing the protocol for no reason.
@@ -1583,6 +1566,8 @@ cdef class Transport:
                     self.core.dirty.append(self)
                 self._maybe_pause_protocol()
                 return
+        if self.cur.len == self.cur.off and self.cur.p != NULL and not self.dirty:
+            self.core._give(&self.cur)
         self._sync_buffered()
         if self.cur.len > self.cur.off:
             if not self.dirty and (self.core.uring or not self.pollout):
@@ -1598,7 +1583,7 @@ cdef class Transport:
                     self.eof_out_pending = False
                     self.eof_out = True
                     c_shutdown(self.fd, SHUT_WR)
-            if self.proto_paused and not self.lost_scheduled:
+            if self.proto_paused and buffered <= self.low and not self.lost_scheduled:
                 self._resume_later()
 
     cdef _maybe_pause_protocol(self):
@@ -1630,11 +1615,17 @@ cdef class Transport:
             return
         if core.uring:
             if self.send_inflight:
+                if self.proto_paused and self._buffered() <= self.low:
+                    self._drained()
                 return  # the send's completion flushes the rest
             if not core.send_now or self.proto_paused or self.closing:
                 self._queue_send()
+                if self.proto_paused and self._buffered() <= self.low:
+                    self._drained()
                 return
         elif self.pollout:
+            if self.proto_paused and self._buffered() <= self.low:
+                self._drained()
             return
         n = c_send(self.fd, self.cur.p + self.cur.off,
                    self.cur.len - self.cur.off, MSG_NOSIGNAL | MSG_DONTWAIT)
@@ -1654,7 +1645,7 @@ cdef class Transport:
         else:
             self.pollout = True
             self._epoll_update()
-            if n > 0 and not self.lost_scheduled and self.proto_paused and self._buffered() <= self.low:
+            if not self.lost_scheduled and self.proto_paused and self._buffered() <= self.low:
                 self._drained()
 
     cdef _flush_in_context(self):
@@ -1819,11 +1810,6 @@ cdef class Transport:
                     if not self.pollout:
                         epoll_ctl(self.core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
                         self.in_epoll = False
-                    if self.wwaiter is not None and self.wwaiter_writable:
-                        # sendfile waits for "writable": let it meet the
-                        # error itself.
-                        self.pollout = False
-                        self._wake_wwaiter()
                 return
             self._read_ready()
 
@@ -2279,7 +2265,7 @@ cdef class Transport:
                 return default
             value = TransportSocket(sock)
         elif name == "peername" and self.peer_len:
-            value = self._peername()
+            value = address_of(&self.peer)
         elif name == "peername" or name == "sockname":
             sock = self._socket_obj()
             if sock is None:
@@ -2392,6 +2378,8 @@ cdef class Listener:
                 raise os_error(errno)
 
     def _rearm(self):
+        if self.closed or self.core.closed:
+            return
         self.paused = False
         try:
             self._arm()
@@ -2401,14 +2389,18 @@ cdef class Listener:
             self.paused = True
             self.core.loop.call_exception_handler({
                 "message": "could not start accepting again", "exception": exc, "socket": self.sock})
-            self.core.loop.call_later(1.0, self._rearm, context=self.ctx)
+            if not self.closed and not self.core.closed:
+                self.core.loop.call_later(1.0, self._rearm, context=self.ctx)
 
     cdef _accept_error(self, int err):
         cdef Core core = self.core
-        if err in (EAGAIN, EINTR, ECONNABORTED, ECANCELED):
+        cdef object ctx
+        cdef bint fatal
+        if self.closed or core.closed or err in (EAGAIN, EINTR, ECONNABORTED, ECANCELED):
             return
-        if self.ctx is not None:
-            PyContext_Enter(self.ctx)
+        ctx = self.ctx
+        if ctx is not None:
+            PyContext_Enter(ctx)
         try:
             core.loop.call_exception_handler({
                 "message": "socket.accept() out of system resource" if err in (EMFILE, ENFILE, ENOBUFS, ENOMEM) else "socket.accept() failed",
@@ -2416,24 +2408,20 @@ cdef class Listener:
                 "socket": self.sock,
             })
         finally:
-            if self.ctx is not None:
-                PyContext_Exit(self.ctx)
-        if err in (EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP):
-            # Fatal descriptor error: stop accepting permanently to prevent
-            # a 100% CPU busy loop.
-            self.paused = True
-            if not core.uring and self.armed and core.epfd >= 0:
-                epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
-                self.armed = False
+            if ctx is not None:
+                PyContext_Exit(ctx)
+        if self.closed or core.closed:
             return
-        if not self.paused:
-            # Same policy as asyncio: stop accepting for a second on resource
-            # or persistent errors.
+        fatal = err in (EBADF, EINVAL, ENOTSOCK, EOPNOTSUPP)
+        if fatal or not self.paused:
+            # Fatal descriptor error: stop permanently to prevent a 100% CPU
+            # spin. Otherwise same policy as asyncio: back off for 1 second.
             self.paused = True
             if not core.uring and self.armed and core.epfd >= 0:
                 epoll_ctl(core.epfd, EPOLL_CTL_DEL, self.fd, NULL)
                 self.armed = False
-            core.loop.call_later(1.0, self._rearm, context=self.ctx)
+            if not fatal:
+                core.loop.call_later(1.0, self._rearm, context=ctx)
 
     cdef _on_accept_cqe(self, int res, unsigned flags):
         cdef bint more = (flags & LL_CQE_F_MORE) != 0
@@ -2454,7 +2442,7 @@ cdef class Listener:
                         # wait. Before the next accept is queued, which uses
                         # `accept_buf` too.
                         self._accept_waiting(1)
-            else:
+            elif not self.closed:
                 self._accept_error(-res)
         finally:
             # Also when a callback raised (Ctrl-C): an accept that has ended
@@ -2847,14 +2835,6 @@ def uring_probe():
 cdef int warned_no_ring_memory = 0
 
 
-cdef _warn_no_ring_memory():
-    if ll_swap_int(&warned_no_ring_memory, 1):
-        return
-    logging.getLogger("ringloop").warning(
-        "io_uring_setup failed with ENOMEM (on some kernels ring memory counts against "
-        "RLIMIT_MEMLOCK unless the process has CAP_IPC_LOCK); this loop uses epoll instead")
-
-
 def _made_then_read(Transport t, waiter):
     if not waiter.done():
         waiter.set_result(None)  # schedules the awaiting task's step
@@ -2963,7 +2943,7 @@ cdef class Core:
         b.len = b.off = 0
         if b.p == NULL:
             return
-        if self.pool == NULL:
+        if self.pool == NULL and not self.closed:
             self.pool = <OutBuf *>malloc(POOL_MAX * sizeof(OutBuf))
         if (self.pool == NULL or b.cap > OUT_KEEP or self.pool_n >= POOL_MAX
                 or self.pool_bytes + <size_t>b.cap > POOL_BYTES_MAX):
@@ -3094,7 +3074,10 @@ cdef class Core:
             elif rc == -ENOMEM:
                 # Not "the kernel has no io_uring" but "this process may not
                 # have another ring": worth saying, once.
-                _warn_no_ring_memory()
+                if not ll_swap_int(&warned_no_ring_memory, 1):
+                    logging.getLogger("ringloop").warning(
+                        "io_uring_setup failed with ENOMEM (on some kernels ring memory counts against "
+                        "RLIMIT_MEMLOCK unless the process has CAP_IPC_LOCK); this loop uses epoll instead")
         if not self.uring:
             self.scratch = <char *>malloc(SCRATCH_SIZE)
             if self.scratch == NULL:
@@ -3110,18 +3093,20 @@ cdef class Core:
                 raise MemoryError()
         return self.scratch
 
-    def _choose_backend(self):
-        self._ensure()
-
     @property
     def backend(self):
+        cdef uint64_t me
         if not ll_load_int(&self.ready):
             if owned(self):
                 self._ensure()
             else:
-                try:
-                    self._claimed_call(Core._choose_backend, (self,))
-                except RuntimeError:
+                me = ll_thread_id()
+                if ll_cas_u64(&self.owner, 0, me):
+                    try:
+                        self._ensure()
+                    finally:
+                        ll_store_u64(&self.owner, 0)
+                else:
                     # Another thread runs the loop and it has opened no
                     # socket yet (the ring belongs to that thread, so it
                     # cannot be made here): say what it will be.
@@ -3146,12 +3131,6 @@ cdef class Core:
     def _ring_enters(self):
         """Tests: how many io_uring_enter calls the ring has made."""
         return self.ring.enters
-
-    cdef inline void _submit_now(self) noexcept:
-        """Hand queued requests to the kernel without waiting for the turn
-        (the kernel refuses if this is not the ring's thread)."""
-        if self.uring and self.ring.fd >= 0:
-            ll_submit_all(&self.ring)
 
     cdef _settle(self):
         """The loop is stopping. Send what the last turn wrote and finish
@@ -3233,11 +3212,6 @@ cdef class Core:
                 t.cancel_sent = False
                 t.wpoll_armed = False
                 t.hup_armed = False
-                if t.send_inflight and (t.closed or not t.send_unsent):
-                    # The old ring is torn down in the background and its
-                    # send may still read this buffer: freed, never reused.
-                    t.send_inflight = False
-                    out_free(&t.fly)
                 if t.closed:
                     t._maybe_release()
                     continue
@@ -3371,19 +3345,41 @@ cdef class Core:
                     l.ctx = None
                     l.armed = False
                     l.accept_unsent = False
+                    l.close_late = True
                     self._fd_del(l.fd, l)
-                    if l.sock is not None:
-                        try:
-                            l.sock.close()
-                        except OSError:
-                            pass
                 l._release()
         if self.ring.fd >= 0:
             ll_ring_close(&self.ring)
-        self._forget_everything()
+        if self.scratch != NULL:
+            free(self.scratch)
+            self.scratch = NULL
+        if self.pool != NULL:
+            while self.pool_n > 0:
+                self.pool_n -= 1
+                free(self.pool[self.pool_n].p)
+            free(self.pool)
+            self.pool = NULL
+            self.pool_bytes = 0
+        self.live.clear()
+        if self.fd_table != NULL:
+            memset(self.fd_table, 0, self.fd_table_cap * sizeof(FdSlot))
+        self.fds_high.clear()
+        self.dirty.clear()
+        self.dirty_spare.clear()
+        self.hups.clear()
+        self.pending_pauses.clear()
+        self.watch.clear()
+        self.tls_mv = None
+        self.tls_buf = None
         if not ll_load_int(&self.ready):
             self.uring = (self.want == "uring")
             ll_store_int(&self.ready, 1)
+        if self.epfd >= 0:
+            c_close(self.epfd)
+            self.epfd = -1
+        if self.wakefd >= 0:
+            c_close(self.wakefd)
+            self.wakefd = -1
 
     cdef void _close_reap(self, int *inflight_ops) noexcept:
         """Closing on the ring's thread: close any last-moment accepted fds
@@ -3430,28 +3426,6 @@ cdef class Core:
                 break
             if rc == 0 and ll_cq_head(ring) == ll_cq_tail(ring):
                 break
-
-    cdef void _forget_everything(self) noexcept:
-        self.live.clear()
-        if self.fd_table != NULL:
-            memset(self.fd_table, 0, self.fd_table_cap * sizeof(FdSlot))
-        self.fds_high.clear()
-        self.dirty.clear()
-        self.dirty_spare.clear()
-        self.hups.clear()
-        self.pending_pauses.clear()
-        self.watch.clear()
-        self.tls_mv = None
-        self.tls_buf = None
-        if not ll_load_int(&self.ready):
-            self.uring = (self.want == "uring")
-            ll_store_int(&self.ready, 1)
-        if self.epfd >= 0:
-            c_close(self.epfd)
-            self.epfd = -1
-        if self.wakefd >= 0:
-            c_close(self.wakefd)
-            self.wakefd = -1
 
     cdef _abandon(self):
         """In a forked child: the ring and the epoll set are the parent's.
@@ -3720,12 +3694,13 @@ cdef class Core:
         cdef Transport t = None
         cdef SSLTransport tls
         cdef bint owned_fd = False
+        cdef object lctx = l.ctx
         cdef object ctx
         try:
             # Each connection gets its own copy of the server's context, as
             # under asyncio: a variable set by one connection's callbacks is
             # not seen by the next connection.
-            ctx = PyContext_Copy(l.ctx)
+            ctx = PyContext_Copy(lctx)
             PyContext_Enter(ctx)
             try:
                 protocol = l.factory()
@@ -3747,7 +3722,8 @@ cdef class Core:
                 t._set_peer(peer, peer_len)
                 t._init(self, fd, None, protocol, None, l.server, ctx)
                 owned_fd = True
-                t._connection_made_now()
+                t.protocol.connection_made(t)
+                t._start_reading()
             finally:
                 PyContext_Exit(ctx)
         except BaseException as exc:
@@ -3765,16 +3741,16 @@ cdef class Core:
                 t._force_close(None if isinstance(exc, (SystemExit, KeyboardInterrupt)) else exc)
             if isinstance(exc, (SystemExit, KeyboardInterrupt)):
                 raise
-            if l.ctx is not None:
-                PyContext_Enter(l.ctx)
+            if lctx is not None:
+                PyContext_Enter(lctx)
             try:
                 self.loop.call_exception_handler({
                     "message": "Error on transport creation for incoming connection",
                     "exception": exc,
                 })
             finally:
-                if l.ctx is not None:
-                    PyContext_Exit(l.ctx)
+                if lctx is not None:
+                    PyContext_Exit(lctx)
 
     # -- the turn ------------------------------------------------------------
 
@@ -3895,7 +3871,6 @@ cdef class Core:
         cdef Transport t
         cdef Listener l
         cdef PyObject *ctx
-        cdef PyObject *prev
         cdef PyObject *entered = NULL   # context we are inside; we own a reference
         cdef bint debug = ll_load_int_relaxed(&(<LoopCore>self.loop)._debug_flag)
         cdef double t0 = 0.0, dt
@@ -3917,24 +3892,13 @@ cdef class Core:
                     ctx = <PyObject *>t.ctx if t.ctx is not None else NULL
                     if op == OP_RECV or op == OP_READABLE or (op == OP_SEND and t.proto_paused):
                         if ctx != entered:
-                            if entered != NULL:
-                                prev = entered
-                                entered = NULL
-                                try:
-                                    context_exit(prev)
-                                finally:
-                                    Py_DECREF(<object>prev)
+                            _exit_ctx(&entered)
                             if ctx != NULL:
                                 context_enter(ctx)
                                 Py_INCREF(<object>ctx)
                                 entered = ctx
                     elif entered != NULL and ctx != entered:
-                        prev = entered
-                        entered = NULL
-                        try:
-                            context_exit(prev)
-                        finally:
-                            Py_DECREF(<object>prev)
+                        _exit_ctx(&entered)
                     if debug:
                         t0 = monotonic()
                     if op == OP_RECV:
@@ -3953,13 +3917,7 @@ cdef class Core:
                             logging.getLogger("asyncio").warning(
                                 "Executing %r took %.3f seconds", t, dt)
                 elif op == OP_ACCEPT:
-                    if entered != NULL:
-                        prev = entered
-                        entered = NULL
-                        try:
-                            context_exit(prev)
-                        finally:
-                            Py_DECREF(<object>prev)
+                    _exit_ctx(&entered)
                     l = <Listener><void *><uintptr_t>(ud & ~<uint64_t>OP_MASK)
                     if debug:
                         t0 = monotonic()
@@ -3979,23 +3937,19 @@ cdef class Core:
                 if head == tail:
                     tail = ll_cq_tail(ring)
         finally:
-            if entered != NULL:
-                ctx, entered = entered, NULL
-                try:
-                    context_exit(ctx)
-                finally:
-                    Py_DECREF(<object>ctx)
+            _exit_ctx(&entered)
             if not self.closed and PyList_GET_SIZE(self.hups):
                 self._after_hups()
 
-    cdef _after_hups(self):
+    cdef void _after_hups(self) noexcept:
         cdef list hups = self.hups
         cdef Py_ssize_t i, n = PyList_GET_SIZE(hups)
-        try:
-            for i in range(n):
-                (<Transport>(<PyListObject *>hups).ob_item[i])._after_hup()
-        finally:
-            hups.clear()
+        cdef Transport t
+        for i in range(n):
+            t = <Transport>(<PyListObject *>hups).ob_item[i]
+            if not t.closed:
+                t._cancel_recv()
+        hups.clear()
 
     cdef _epoll_turn(self, int64_t ns):
         """epoll_wait on the core's set: native sockets (epoll backend) run
@@ -4007,7 +3961,6 @@ cdef class Core:
         cdef object obj
         cdef tuple high_entry
         cdef PyObject *ctx
-        cdef PyObject *prev
         cdef PyObject *entered = NULL   # as in _run_completions
         cdef list ent
         cdef Handle h
@@ -4068,13 +4021,7 @@ cdef class Core:
                         t = <Transport>obj
                         ctx = <PyObject *>t.ctx if t.ctx is not None else NULL
                         if ctx != entered:
-                            if entered != NULL:
-                                prev = entered
-                                entered = NULL
-                                try:
-                                    context_exit(prev)
-                                finally:
-                                    Py_DECREF(<object>prev)
+                            _exit_ctx(&entered)
                             if ctx != NULL:
                                 context_enter(ctx)
                                 Py_INCREF(<object>ctx)
@@ -4088,13 +4035,7 @@ cdef class Core:
                                 logging.getLogger("asyncio").warning(
                                     "Executing %r took %.3f seconds", t, dt)
                     else:
-                        if entered != NULL:
-                            prev = entered
-                            entered = NULL
-                            try:
-                                context_exit(prev)
-                            finally:
-                                Py_DECREF(<object>prev)
+                        _exit_ctx(&entered)
                         l = <Listener>obj
                         if debug:
                             t0 = monotonic()
@@ -4105,13 +4046,7 @@ cdef class Core:
                                 logging.getLogger("asyncio").warning(
                                     "Executing accept on %r took %.3f seconds", l.sock, dt)
                     continue
-                if entered != NULL:
-                    prev = entered
-                    entered = NULL
-                    try:
-                        context_exit(prev)
-                    finally:
-                        Py_DECREF(<object>prev)
+                _exit_ctx(&entered)
                 ent = watch.get(fd)
                 if ent is None or <uint32_t>ent[2] != gen:
                     continue
@@ -4130,12 +4065,7 @@ cdef class Core:
                         else:
                             PyList_Append((<LoopCore>self.loop).ready, h)
         finally:
-            if entered != NULL:
-                ctx, entered = entered, NULL
-                try:
-                    context_exit(ctx)
-                finally:
-                    Py_DECREF(<object>ctx)
+            _exit_ctx(&entered)
 
 
 # -- scheduling ----------------------------------------------------------------
@@ -4146,34 +4076,6 @@ def format_callback(callback, args):
     cannot break the error report."""
     name = getattr(callback, "__qualname__", None) or getattr(callback, "__name__", None) or reprlib.repr(callback)
     return "{}({})".format(name, ", ".join(reprlib.repr(a) for a in args or ()))
-
-
-def _extract_stack():
-    """The Python stack of the caller, innermost frame last, without source
-    lines (they are looked up only if the traceback is printed)."""
-    # The innermost Python frame of this thread (this file is Cython and
-    # pushes none of its own). There is none when the call comes from a thread
-    # that runs no Python code (call_soon_threadsafe passed to
-    # start_new_thread, a C library's thread). sys._getframe() cannot be
-    # asked then: it raises ValueError up to 3.14, and on 3.15 it raises
-    # SystemError or crashes the process.
-    cdef PyObject *f = <PyObject *>PyThreadState_GetFrame(PyThreadState_Get())
-    if f == NULL:
-        return traceback.StackSummary()
-    frame = <object>f
-    Py_DECREF(frame)  # <object> took its own reference
-    stack = traceback.StackSummary.extract(
-        traceback.walk_stack(frame), limit=10, lookup_lines=False)
-    stack.reverse()
-    return stack
-
-
-def _format_handle(Handle h):
-    cb = h._callback
-    task = getattr(cb, "__self__", None)
-    if isinstance(task, asyncio.Task):
-        return repr(task)  # a task step: the task says more than the handle
-    return repr(h)
 
 
 class _HandleClass(asyncio.Handle):
@@ -4647,11 +4549,23 @@ cdef class LoopCore:
     cdef _debug_check(self, Handle h, object callback, str method):
         """Debug mode: refuse what cannot be a callback, as asyncio does, and
         remember where the handle was created."""
+        cdef PyObject *f
         if asyncio.iscoroutine(callback) or inspect.iscoroutinefunction(callback):
             raise TypeError(f"coroutines cannot be used with {method}()")
         if not callable(callback):
             raise TypeError(f"a callable object was expected by {method}(), got {callback!r}")
-        h.source_traceback = _extract_stack()
+        # Innermost Python frame of this thread (Cython pushes none of its own);
+        # NULL on a C thread running no Python code (sys._getframe() crashes on 3.15).
+        f = <PyObject *>PyThreadState_GetFrame(PyThreadState_Get())
+        if f == NULL:
+            h.source_traceback = traceback.StackSummary()
+        else:
+            frame = <object>f
+            Py_DECREF(frame)  # <object> took its own reference
+            stack = traceback.StackSummary.extract(
+                traceback.walk_stack(frame), limit=10, lookup_lines=False)
+            stack.reverse()
+            h.source_traceback = stack
 
     cdef _run_debug(self, Handle h):
         """Debug mode: run one handle and log it if it was slow."""
@@ -4664,8 +4578,11 @@ cdef class LoopCore:
             self._current_handle = None
         dt = monotonic() - t0
         if dt >= self.slow_callback_duration:
+            cb = h._callback
+            task = getattr(cb, "__self__", None)
             logging.getLogger("asyncio").warning(
-                "Executing %s took %.3f seconds", _format_handle(h), dt)
+                "Executing %s took %.3f seconds",
+                repr(task) if isinstance(task, asyncio.Task) else repr(h), dt)
 
     cdef inline bint _on_loop_thread(self) noexcept:
         return ll_load_u64_relaxed(&self.thread_id) == ll_thread_id()
@@ -4809,6 +4726,8 @@ cdef class LoopCore:
             raise RuntimeError("Event loop is not initialized")
         if not owned(self._core):
             return self._core._claimed_call(LoopCore.add_reader, (self, fd, callback) + args)
+        if self._core.closed:
+            raise RuntimeError("Event loop is closed")
         h = self._handle(callback, args, None)
         if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, "add_reader")
@@ -4820,6 +4739,8 @@ cdef class LoopCore:
             raise RuntimeError("Event loop is not initialized")
         if not owned(self._core):
             return self._core._claimed_call(LoopCore.remove_reader, (self, fd))
+        if self._core.closed:
+            return False
         return self._core._watch_remove(self._fileno(fd), 0)
 
     def add_writer(self, fd, callback, *args):
@@ -4828,6 +4749,8 @@ cdef class LoopCore:
             raise RuntimeError("Event loop is not initialized")
         if not owned(self._core):
             return self._core._claimed_call(LoopCore.add_writer, (self, fd, callback) + args)
+        if self._core.closed:
+            raise RuntimeError("Event loop is closed")
         h = self._handle(callback, args, None)
         if ll_load_int_relaxed(&self._debug_flag):
             self._debug_check(h, callback, "add_writer")
@@ -4839,6 +4762,8 @@ cdef class LoopCore:
             raise RuntimeError("Event loop is not initialized")
         if not owned(self._core):
             return self._core._claimed_call(LoopCore.remove_writer, (self, fd))
+        if self._core.closed:
+            return False
         return self._core._watch_remove(self._fileno(fd), 1)
 
     # -- running -------------------------------------------------------------
@@ -4930,7 +4855,8 @@ cdef class LoopCore:
                     ll_store_u64(&self.thread_id, 0)
                 # Leave nothing queued but unsubmitted on this thread's ring:
                 # the loop may next run on another thread (see _bind_thread).
-                core._submit_now()
+                if core.uring and core.ring.fd >= 0:
+                    ll_submit_all(&core.ring)
         finally:
             ll_store_u64(&core.owner, 0)
 
@@ -5088,7 +5014,6 @@ cdef class LoopCore:
         self.batch = batch
         i = 0
         cdef PyObject *ctx
-        cdef PyObject *prev
         cdef PyObject *entered = NULL
         cdef object cb
         cdef tuple hargs
@@ -5120,12 +5045,7 @@ cdef class LoopCore:
                         hargs = h.args
                     ctx = <PyObject *>h.context if h.context is not None else NULL
                     if ctx != entered and entered != NULL:
-                        prev = entered
-                        entered = NULL
-                        try:
-                            context_exit(prev)
-                        finally:
-                            Py_DECREF(<object>prev)
+                        _exit_ctx(&entered)
                     try:
                         if entered == NULL and ctx != NULL:
                             context_enter(ctx)
@@ -5143,13 +5063,7 @@ cdef class LoopCore:
                     except BaseException as exc:
                         # Exit the handle's context BEFORE call_exception_handler(),
                         # which enters handle.get_context() itself.
-                        if entered != NULL:
-                            prev = entered
-                            entered = NULL
-                            try:
-                                context_exit(prev)
-                            finally:
-                                Py_DECREF(<object>prev)
+                        _exit_ctx(&entered)
                         h._report_exception(exc, cb, hargs)
         except BaseException:
             # SystemExit / KeyboardInterrupt: keep what has not run, ahead of
@@ -5157,13 +5071,7 @@ cdef class LoopCore:
             self.ready[0:0] = batch[i:]
             raise
         finally:
-            if entered != NULL:
-                prev = entered
-                entered = NULL
-                try:
-                    context_exit(prev)
-                finally:
-                    Py_DECREF(<object>prev)
+            _exit_ctx(&entered)
             cb = None
             hargs = None
             h = None
